@@ -49,7 +49,7 @@ jobs:
           - os: windows-latest
             asset_name: TFADS-Analysis-windows-x64.zip
           - os: macos-latest
-            asset_name: TFADS-Analysis-macos.zip
+            asset_name: TFADS-Analysis-macos.dmg
 
     steps:
       - uses: actions/checkout@v4
@@ -86,18 +86,26 @@ jobs:
             --noconfirm \
             --clean \
             --windowed \
-            --onefile \
             --name "TFADS-Analysis" \
             --collect-submodules "pyqtgraph" \
             --collect-submodules "matplotlib.backends" \
             tfads/app.py
 
-      - name: Package desktop executable (macOS)
+      - name: Package desktop app (macOS DMG, unsigned)
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          chmod +x dist/TFADS-Analysis || true
-          zip -j "dist/${{ matrix.asset_name }}" dist/TFADS-Analysis
+          test -d "dist/TFADS-Analysis.app"
+          mkdir -p "dist/dmg-root"
+          cp -R "dist/TFADS-Analysis.app" "dist/dmg-root/"
+          ln -s /Applications "dist/dmg-root/Applications"
+          hdiutil create \
+            -volname "TFADS-Analysis" \
+            -srcfolder "dist/dmg-root" \
+            -ov \
+            -format UDZO \
+            "dist/${{ matrix.asset_name }}"
+          rm -rf "dist/dmg-root"
 
       - name: Upload desktop artifact
         uses: actions/upload-artifact@v4
