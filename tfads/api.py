@@ -1,0 +1,235 @@
+"""Public Python API for TFADS analysis.
+
+This module exposes high-level functions for downstream custom analyses:
+    - load_data()
+    - detect_peaks()
+    - apply_gates()
+    - export_results()
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import pandas as pd
+
+from tfads.io.loader import load_trace
+from tfads.peaks.detect import detect_peaks_channel
+from tfads.gating.engine import apply_gating
+
+
+def load_data(
+    filepath: str | Path,
+    fs: float = 10_000_000,
+    gains: Optional[dict[int, float]] = None,
+) -> dict:
+    """Load raw voltage traces from file.
+
+    Parameters
+    ----------
+    filepath : str or Path
+        Path to the data file (CSV/XLS/XLSX/FCS, binary, HDF5, TDMS).
+    fs : float
+        Sampling frequency in Hz. Default is 10 MHz.
+    gains : dict, optional
+        Per-channel gain scaling factors. Keys are channel indices (0, 1, 2).
+
+    Returns
+    -------
+    dict
+        {
+            "data": np.ndarray of shape (n_channels, n_samples), dtype float32,
+            "fs": float,
+            "n_channels": int,
+            "n_samples": int,
+            "filepath": str,
+        }
+    """
+    filepath = Path(filepath)
+    data, resolved_fs = load_trace(filepath, fs, return_fs=True)
+
+    if gains:
+        for ch, gain in gains.items():
+            if 0 <= ch < data.shape[0]:
+                data[ch] = data[ch] * gain
+
+    return {
+        "data": data,
+        "fs": float(resolved_fs),
+        "n_channels": data.shape[0],
+        "n_samples": data.shape[1],
+        "filepath": str(filepath),
+    }
+
+
+def detect_peaks(
+    data: np.ndarray,
+    fs: float,
+    thresh_up: float = 0.1,
+    thresh_low: Optional[float] = None,
+    min_spacing_ms: float = 0.1,
+) -> list[dict]:
+    """Detect peaks in multi-channel data.
+
+    Parameters
+    ----------
+    data : np.ndarray
+        Signal data of shape (n_channels, n_samples), dtype float32.
+    fs : float
+        Sampling frequency in Hz.
+    thresh_up : float
+        Upper threshold for peak detection (V).
+    thresh_low : float, optional
+        Lower threshold for hysteresis. Defaults to thresh_up - 0.01 V.
+    min_spacing_ms : float
+        Minimum peak spacing in milliseconds.
+
+    Returns
+    -------
+    list[dict]
+        One dict per channel with keys:
+            - "peak_idx": np.ndarray of peak maximum indices
+            - "amplitude": np.ndarray of peak amplitudes (V)
+            - "width_ms": np.ndarray of peak widths (ms)
+            - "area": np.ndarray of peak areas (V·ms)
+            - "start_idx": np.ndarray of start sample indices
+            - "end_idx": np.ndarray of end sample indices
+    """
+    if thresh_low is None:
+        thresh_low = thresh_up - 0.01
+
+    n_channels = data.shape[0]
+    results = []
+
+    for ch in range(n_channels):
+        result = detect_peaks_channel(
+            signal=data[ch],
+            fs=fs,
+            thresh_up=np.float32(thresh_up),
+            thresh_low=np.float32(thresh_low),
+            min_spacing_ms=np.float32(min_spacing_ms),
+        )
+        results.append(result)
+
+    return results
+
+
+def apply_gates(
+    peak_results: list[dict],
+    amp_min: float = 0.0,
+    amp_max: float = 50.0,
+    width_min: float = 0.0,
+    width_max: float = 50.0,
+    area_min: Optional[float] = None,
+    area_max: Optional[float] = None,
+    secondary_enabled: bool = False,
+) -> list[np.ndarray]:
+    """Apply gating filters to detected peaks.
+
+    Parameters
+    ----------
+    peak_results : list[dict]
+        Output from detect_peaks().
+    amp_min, amp_max : float
+        Amplitude gate limits (V).
+    width_min, width_max : float
+        Width gate limits (ms).
+    area_min, area_max : float, optional
+        Area gate limits (V·ms). Used only if secondary_enabled is True.
+    secondary_enabled : bool
+        Whether to apply secondary gating on peak area.
+
+    Returns
+    -------
+    list[np.ndarray]
+        One boolean mask per channel (True = peak passes gates).
+    """
+    masks = []
+    for ch_result in peak_results:
+        mask = apply_gating(
+            amplitude=ch_result["amplitude"],
+            width_ms=ch_result["width_ms"],
+            area=ch_result["area"],
+            amp_min=amp_min,
+            amp_max=amp_max,
+            width_min=width_min,
+            width_max=width_max,
+            area_min=area_min if secondary_enabled else 0.0,
+            area_max=area_max if secondary_enabled else float("inf"),
+            secondary_enabled=secondary_enabled,
+        )
+        masks.append(mask)
+    return masks
+
+
+def export_results(
+    peak_results: list[dict],
+    masks: Optional[list[np.ndarray]] = None,
+    fs: float = 10_000_000,
+    time_scale: float = 1.0,
+    output_path: Optional[str | Path] = None,
+    format: str = "csv",
+) -> Optional[pd.DataFrame]:
+    """Export peak tables to DataFrame and optionally to file.
+
+    Parameters
+    ----------
+    peak_results : list[dict]
+        Output from detect_peaks().
+    masks : list[np.ndarray], optional
+        Output from apply_gates(). If provided, adds a "selected" column.
+    fs : float
+        Sampling frequency in Hz (for time conversion).
+    time_scale : float
+        Multiplier applied to exported time columns to match timeline scaling.
+    output_path : str or Path, optional
+        If provided, saves the table to this path.
+    format : str
+        Export format: "csv" or "excel".
+
+    Returns
+    -------
+    pd.DataFrame or None
+        The peak table DataFrame. None if output_path is provided and format
+        is used for file export.
+    """
+    rows = []
+    channel_names = ["PMT-1", "PMT-2", "PMT-3"]
+    time_scale = max(float(time_scale), 1e-12)
+
+    for ch_idx, ch_result in enumerate(peak_results):
+        n_peaks = len(ch_result["peak_idx"])
+        for i in range(n_peaks):
+            row = {
+                "channel": (
+                    channel_names[ch_idx]
+                    if ch_idx < len(channel_names)
+                    else f"CH-{ch_idx}"
+                ),
+                "peak_index": int(ch_result["peak_idx"][i]),
+                "start_index": int(ch_result["start_idx"][i]),
+                "end_index": int(ch_result["end_idx"][i]),
+                "time_ms": float(ch_result["peak_idx"][i] / fs * 1000 * time_scale),
+                "amplitude_V": float(ch_result["amplitude"][i]),
+                "width_ms": float(ch_result["width_ms"][i]),
+                "area_Vms": float(ch_result["area"][i]),
+            }
+            if masks and ch_idx < len(masks):
+                row["selected"] = bool(masks[ch_idx][i])
+            rows.append(row)
+
+    df = pd.DataFrame(rows)
+
+    if output_path is not None:
+        output_path = Path(output_path)
+        if format == "csv":
+            df.to_csv(output_path, index=False)
+        elif format == "excel":
+            df.to_excel(str(output_path), index=False)
+        else:
+            raise ValueError(f"Unsupported format: {format}")
+        return None
+
+    return df

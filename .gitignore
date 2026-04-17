@@ -1,0 +1,53 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+*.spec.bak
+
+# Virtual environments (local dev only)
+.venv/
+venv/
+ENV/
+env/
+!.venv/README.md
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test & coverage
+.coverage
+.coverage.*
+htmlcov/
+.pytest_cache/
+.ruff_cache/
+
+# Documentation
+docs/_build/
+
+# PyInstaller
+*.manifest
+*.spec
+
+# Data files (large)
+*.h5
+*.hdf5
+*.tdms
+*.bin
+/Example_data
+
+# Local scratch/debug artifacts
+_data_*.txt
+_examine_data*.py
+*.log

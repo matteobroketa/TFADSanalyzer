@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+title: "TFADS-Analysis"
+message: "If you use this software, please cite the original TFADS LabVIEW pipeline authors and this Python implementation by Matteo Broketa."
+type: software
+authors:
+  - name: "TFADS Team"
+  - family-names: "Broketa"
+    given-names: "Matteo"
+repository-code: "https://github.com/matteobroketa/TFADSanalyzer"
+license: "MIT"
+version: "1.0.0"

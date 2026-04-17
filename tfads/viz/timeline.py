@@ -1,0 +1,461 @@
+"""Timeline view using pyqtgraph for GPU-accelerated waveform visualization."""
+
+from __future__ import annotations
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import QTimer, Qt, Signal
+from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+# Color scheme matching LabVIEW
+COLORS = {
+    "PMT-1": "#1f77b4",  # Blue
+    "PMT-2": "#2ca02c",  # Green
+    "PMT-3": "#d62728",  # Red
+    "threshold": "#ff7f0e",  # Orange
+    "selected": "#e377c2",  # Magenta
+    "background": "#2b2b2b",
+    "text": "#ffffff",
+    "grid": "#404040",
+}
+
+CHANNEL_NAMES = ["PMT-1", "PMT-2", "PMT-3"]
+CHANNEL_COLORS = [COLORS["PMT-1"], COLORS["PMT-2"], COLORS["PMT-3"]]
+
+
+class TimeAxisItem(pg.AxisItem):
+    """Axis that renders sample-index x values as scaled time."""
+
+    def __init__(self, orientation: str = "bottom"):
+        super().__init__(orientation=orientation)
+        self._fs = 1.0
+        self._time_scale = 1.0
+        self._display_in_minutes = False
+
+    def set_transform(self, fs: float, time_scale: float, display_in_minutes: bool):
+        self._fs = max(float(fs), 1e-12)
+        self._time_scale = max(float(time_scale), 1e-12)
+        self._display_in_minutes = bool(display_in_minutes)
+
+    def tickStrings(self, values, scale, spacing):
+        del scale, spacing
+        fs = self._fs
+        time_scale = self._time_scale
+        in_minutes = self._display_in_minutes
+        labels = []
+        for value in values:
+            display_seconds = float(value) / fs * time_scale
+            shown = display_seconds / 60.0 if in_minutes else display_seconds
+            labels.append(f"{shown:.3f}".rstrip("0").rstrip("."))
+        return labels
+
+
+class TimelineViewBox(pg.ViewBox):
+    """Custom view box with explicit wheel-zoom mode mapping.
+
+    Mapping:
+    - Wheel: X only
+    - Shift + Wheel: Y only
+    - Ctrl + Shift + Wheel: X and Y
+    """
+
+    def wheelEvent(self, ev, axis=None):
+        mods = ev.modifiers()
+        if (mods & Qt.ControlModifier) and (mods & Qt.ShiftModifier):
+            axis = None
+        elif mods & Qt.ShiftModifier:
+            axis = 1
+        else:
+            axis = 0
+        super().wheelEvent(ev, axis=axis)
+
+
+def _normalize_channel_display(
+    channel_display: dict[int, dict] | None,
+    n_channels: int,
+) -> dict[int, dict]:
+    """Normalize display config for channels."""
+    cfg = {}
+    for idx in range(n_channels):
+        defaults = {
+            "visible": True,
+            "order": idx + 1,
+            "color": CHANNEL_COLORS[idx] if idx < len(CHANNEL_COLORS) else "#ffffff",
+            "opacity": 1.0,
+        }
+        user = {}
+        if channel_display and idx in channel_display:
+            user = channel_display[idx] or {}
+        cfg[idx] = {
+            "visible": bool(user.get("visible", defaults["visible"])),
+            "order": int(user.get("order", defaults["order"])),
+            "color": str(user.get("color", defaults["color"])),
+            "opacity": float(
+                max(0.05, min(1.0, user.get("opacity", defaults["opacity"])))
+            ),
+        }
+    return cfg
+
+
+class TimelineView(QWidget):
+    """Interactive timeline view for raw voltage traces."""
+
+    threshold_changed = Signal(float, float)  # (thresh_up, thresh_low)
+    region_selected = Signal(float, float)  # (start_time, end_time)
+    time_gates_changed = Signal(object)  # list[(start_s, end_s)] in scaled seconds
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._threshold_lines = {}
+        self._channel_plots = []
+        self._peak_scatters: dict[int, pg.ScatterPlotItem] = {}
+        self._time_gate_regions = []
+        self._time_gate_ranges: list[tuple[float, float]] = []
+        self._suppress_time_gate_signal = False
+        self._peak_results: list[dict] = []
+        self._fs = 10_000_000.0
+        self._n_samples = 0
+        self._time_scale = 1.0
+        self._display_in_minutes = False
+        self._channel_display = _normalize_channel_display(None, 3)
+        self._setup_ui()
+
+    def _setup_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        self._axis_bottom = TimeAxisItem(orientation="bottom")
+        self._view_box = TimelineViewBox(enableMenu=False)
+        self.plot_widget = pg.PlotWidget(
+            axisItems={"bottom": self._axis_bottom},
+            viewBox=self._view_box,
+        )
+        self.plot_widget.setBackground(COLORS["background"])
+        self.plot_widget.showGrid(x=True, y=True, alpha=0.3)
+        self.plot_widget.setLabel("left", "Voltage (V)")
+        self.plot_widget.setLabel("bottom", "Time (s)")
+        self.plot_widget.getAxis("left").setPen(pg.mkPen(COLORS["text"]))
+        self.plot_widget.getAxis("bottom").setPen(pg.mkPen(COLORS["text"]))
+        self.plot_widget.getAxis("left").setTextPen(pg.mkPen(COLORS["text"]))
+        self.plot_widget.getAxis("bottom").setTextPen(pg.mkPen(COLORS["text"]))
+
+        self.plot_widget.setMouseEnabled(x=True, y=True)
+        self.plot_widget.enableAutoRange(x=False, y=True)
+        self.plot_widget.getPlotItem().sigXRangeChanged.connect(
+            self._on_x_range_changed
+        )
+
+        self._crosshair_v = pg.InfiniteLine(
+            angle=90,
+            movable=False,
+            pen=pg.mkPen(COLORS["text"], style=Qt.DashLine),
+        )
+        self._crosshair_v.setZValue(100)
+        self._crosshair_v.hide()
+        self.plot_widget.addItem(self._crosshair_v)
+
+        self._peak_update_timer = QTimer(self)
+        self._peak_update_timer.setSingleShot(True)
+        self._peak_update_timer.setInterval(25)
+        self._peak_update_timer.timeout.connect(self._update_visible_peak_markers)
+
+        layout.addWidget(self.plot_widget)
+
+    def set_time_scale(self, time_scale: float):
+        """Set x-axis time multiplier for display and time gating."""
+        self._time_scale = max(float(time_scale), 1e-12)
+        self._update_axis_mode()
+        # Recompute gate values in scaled seconds against unchanged sample-index regions.
+        self._refresh_time_gate_ranges(emit=True)
+
+    def get_time_scale(self) -> float:
+        """Return current timeline time scale."""
+        return float(self._time_scale)
+
+    def set_channel_display(self, channel_display: dict[int, dict]):
+        """Set per-channel display config (visible/order/color/opacity)."""
+        self._channel_display = _normalize_channel_display(channel_display, 3)
+
+    def _update_axis_mode(self):
+        """Update axis transform and unit label."""
+        total_display_seconds = 0.0
+        if self._fs > 0 and self._n_samples > 0:
+            total_display_seconds = (
+                float(self._n_samples) / self._fs
+            ) * self._time_scale
+        self._display_in_minutes = total_display_seconds > 60.0
+        self._axis_bottom.set_transform(
+            self._fs,
+            self._time_scale,
+            self._display_in_minutes,
+        )
+        unit = "min" if self._display_in_minutes else "s"
+        self.plot_widget.setLabel("bottom", f"Time ({unit})")
+
+    def _display_seconds_to_x(self, display_seconds: float) -> float:
+        base_seconds = float(display_seconds) / self._time_scale
+        return base_seconds * self._fs
+
+    def _x_to_display_seconds(self, x_value: float) -> float:
+        base_seconds = float(x_value) / self._fs
+        return base_seconds * self._time_scale
+
+    def _make_color(self, color_hex: str, opacity: float):
+        color = pg.mkColor(color_hex)
+        color.setAlphaF(float(max(0.05, min(1.0, opacity))))
+        return color
+
+    def plot_trace(self, channels: np.ndarray, fs: float):
+        """Plot voltage traces for all channels."""
+        existing_regions_x = [
+            tuple(region.getRegion()) for region in self._time_gate_regions
+        ]
+        self.plot_widget.clear()
+        self._channel_plots = []
+        self._threshold_lines = {}
+        self._peak_scatters = {}
+        self._peak_results = []
+        self._time_gate_regions = []
+        self._time_gate_ranges = []
+
+        self._fs = float(fs)
+        self._n_samples = int(channels.shape[1]) if channels.ndim == 2 else 0
+        self._channel_display = _normalize_channel_display(
+            self._channel_display, int(channels.shape[0])
+        )
+        self._update_axis_mode()
+
+        n_channels = channels.shape[0]
+        ordered = sorted(
+            range(n_channels),
+            key=lambda idx: (self._channel_display[idx]["order"], idx),
+        )
+
+        for ch_idx in ordered:
+            style = self._channel_display[ch_idx]
+            if not style["visible"]:
+                continue
+            y_data = np.asarray(channels[ch_idx], dtype=np.float32)
+            color = self._make_color(style["color"], style["opacity"])
+            pen = pg.mkPen(color, width=1)
+            curve = self.plot_widget.plot(
+                y=y_data,
+                pen=pen,
+                name=(
+                    CHANNEL_NAMES[ch_idx]
+                    if ch_idx < len(CHANNEL_NAMES)
+                    else f"CH-{ch_idx}"
+                ),
+            )
+            curve.setClipToView(True)
+            curve.setDownsampling(auto=True, method="peak")
+            self._channel_plots.append(curve)
+
+        self._add_threshold_lines()
+
+        self._crosshair_v = pg.InfiniteLine(
+            angle=90,
+            movable=False,
+            pen=pg.mkPen(COLORS["text"], style=Qt.DashLine),
+        )
+        self._crosshair_v.setZValue(100)
+        self._crosshair_v.hide()
+        self.plot_widget.addItem(self._crosshair_v)
+
+        x_max = max(self._n_samples - 1, 1)
+        self.plot_widget.setLimits(xMin=0.0, xMax=float(x_max))
+        self.plot_widget.setXRange(0.0, float(x_max), padding=0.0)
+        if self._channel_plots:
+            self.plot_widget.getViewBox().autoRange(items=self._channel_plots)
+
+        if existing_regions_x:
+            self._suppress_time_gate_signal = True
+            for x0, x1 in existing_regions_x:
+                self._create_time_gate_region_from_x(float(x0), float(x1))
+            self._suppress_time_gate_signal = False
+            self._refresh_time_gate_ranges(emit=False)
+
+    def _add_threshold_lines(self):
+        self._thresh_up_line = pg.InfiniteLine(
+            angle=0,
+            movable=True,
+            pen=pg.mkPen(COLORS["threshold"], width=2),
+            label="T_up",
+        )
+        self._thresh_up_line.sigPositionChanged.connect(self._on_threshold_changed)
+        self.plot_widget.addItem(self._thresh_up_line)
+
+        self._thresh_low_line = pg.InfiniteLine(
+            angle=0,
+            movable=True,
+            pen=pg.mkPen(COLORS["threshold"], width=2, style=Qt.DashLine),
+            label="T_low",
+        )
+        self._thresh_low_line.sigPositionChanged.connect(self._on_threshold_changed)
+        self.plot_widget.addItem(self._thresh_low_line)
+
+        self._threshold_lines["up"] = self._thresh_up_line
+        self._threshold_lines["low"] = self._thresh_low_line
+
+    def set_thresholds(self, thresh_up: float, thresh_low: float):
+        if "up" in self._threshold_lines:
+            self._threshold_lines["up"].setPos(thresh_up)
+        if "low" in self._threshold_lines:
+            self._threshold_lines["low"].setPos(thresh_low)
+
+    def _on_threshold_changed(self):
+        if "up" in self._threshold_lines and "low" in self._threshold_lines:
+            self.threshold_changed.emit(
+                self._threshold_lines["up"].value(),
+                self._threshold_lines["low"].value(),
+            )
+
+    def _create_time_gate_region_from_x(self, x0: float, x1: float):
+        region = pg.LinearRegionItem(
+            values=[float(min(x0, x1)), float(max(x0, x1))],
+            orientation=pg.LinearRegionItem.Vertical,
+            movable=True,
+            brush=pg.mkBrush(227, 119, 194, 40),
+            pen=pg.mkPen(COLORS["selected"], width=2),
+            hoverBrush=pg.mkBrush(227, 119, 194, 70),
+        )
+        region.setZValue(8)
+        region.sigRegionChanged.connect(self._on_time_region_changed)
+        self.plot_widget.addItem(region)
+        self._time_gate_regions.append(region)
+
+    def _create_time_gate_region(self, start_s: float, end_s: float):
+        self._create_time_gate_region_from_x(
+            self._display_seconds_to_x(start_s),
+            self._display_seconds_to_x(end_s),
+        )
+
+    def _refresh_time_gate_ranges(self, emit: bool = True):
+        ranges: list[tuple[float, float]] = []
+        for region in self._time_gate_regions:
+            start_x, end_x = region.getRegion()
+            start_s = self._x_to_display_seconds(start_x)
+            end_s = self._x_to_display_seconds(end_x)
+            ranges.append((float(min(start_s, end_s)), float(max(start_s, end_s))))
+        ranges.sort(key=lambda item: item[0])
+        self._time_gate_ranges = ranges
+        if emit and not self._suppress_time_gate_signal:
+            self.time_gates_changed.emit(list(self._time_gate_ranges))
+
+    def _on_time_region_changed(self):
+        if self._suppress_time_gate_signal:
+            return
+        self._refresh_time_gate_ranges(emit=True)
+
+    def add_time_gate(self, start_s: float | None = None, end_s: float | None = None):
+        view_start, view_end = self.get_view_range()
+        if (
+            not np.isfinite(view_start)
+            or not np.isfinite(view_end)
+            or view_end <= view_start
+        ):
+            view_start, view_end = 0.0, max(1.0 / self._fs, 1.0)
+        span = max(1e-9, view_end - view_start)
+        if start_s is None or end_s is None:
+            start_s = view_start + span * 0.35
+            end_s = view_start + span * 0.65
+        self._suppress_time_gate_signal = True
+        self._create_time_gate_region(
+            float(min(start_s, end_s)), float(max(start_s, end_s))
+        )
+        self._suppress_time_gate_signal = False
+        self._refresh_time_gate_ranges(emit=True)
+
+    def clear_time_gates(self, emit: bool = True):
+        for region in self._time_gate_regions:
+            self.plot_widget.removeItem(region)
+        self._time_gate_regions = []
+        self._time_gate_ranges = []
+        if emit:
+            self.time_gates_changed.emit([])
+
+    def get_time_gates(self) -> list[tuple[float, float]]:
+        return list(self._time_gate_ranges)
+
+    def set_time_gates(self, ranges: list[tuple[float, float]], emit: bool = True):
+        self._suppress_time_gate_signal = True
+        self.clear_time_gates(emit=False)
+        for start_s, end_s in ranges:
+            self._create_time_gate_region(
+                float(min(start_s, end_s)), float(max(start_s, end_s))
+            )
+        self._suppress_time_gate_signal = False
+        self._refresh_time_gate_ranges(emit=emit)
+
+    def mark_peaks(self, peak_results: list[dict]):
+        self._peak_results = peak_results
+        for scatter in self._peak_scatters.values():
+            self.plot_widget.removeItem(scatter)
+        self._peak_scatters = {}
+
+        for ch_idx in range(len(peak_results)):
+            style = self._channel_display.get(ch_idx, {})
+            if not style.get("visible", True):
+                continue
+            brush = pg.mkBrush(
+                self._make_color(
+                    style.get("color", "#ffffff"), style.get("opacity", 1.0)
+                )
+            )
+            scatter = pg.ScatterPlotItem(size=4, pen=None, brush=brush)
+            scatter.setZValue(50)
+            self.plot_widget.addItem(scatter)
+            self._peak_scatters[ch_idx] = scatter
+
+        self._update_visible_peak_markers()
+
+    def _on_x_range_changed(self, _view_box, _range):
+        if self._peak_results:
+            self._peak_update_timer.start()
+
+    def _update_visible_peak_markers(self):
+        if not self._peak_results or not self._peak_scatters:
+            return
+
+        x_range = self.plot_widget.viewRange()[0]
+        x_min = float(min(x_range[0], x_range[1]))
+        x_max = float(max(x_range[0], x_range[1]))
+        i0 = max(0, int(np.floor(x_min)))
+        i1 = min(max(self._n_samples - 1, 0), int(np.ceil(x_max)))
+        max_markers = 5000
+
+        for ch_idx, scatter in self._peak_scatters.items():
+            ch_result = self._peak_results[ch_idx]
+            peak_idx = np.asarray(ch_result.get("peak_idx", []), dtype=np.int32)
+            amplitude = np.asarray(ch_result.get("amplitude", []), dtype=np.float32)
+            if peak_idx.size == 0:
+                scatter.setData([], [])
+                continue
+            left = int(np.searchsorted(peak_idx, i0, side="left"))
+            right = int(np.searchsorted(peak_idx, i1, side="right"))
+            vis_idx = peak_idx[left:right]
+            vis_amp = amplitude[left:right]
+            if vis_idx.size > max_markers:
+                step = int(np.ceil(vis_idx.size / max_markers))
+                vis_idx = vis_idx[::step]
+                vis_amp = vis_amp[::step]
+            scatter.setData(x=vis_idx.astype(np.float32), y=vis_amp.astype(np.float32))
+
+    def get_view_range(self):
+        x_range = self.plot_widget.viewRange()[0]
+        return self._x_to_display_seconds(x_range[0]), self._x_to_display_seconds(
+            x_range[1]
+        )
+
+    def get_y_range(self):
+        y_range = self.plot_widget.viewRange()[1]
+        return y_range[0], y_range[1]
+
+    def set_y_range(self, y_min: float, y_max: float):
+        if y_min >= y_max:
+            return
+        self.plot_widget.setYRange(y_min, y_max, padding=0)
+
+    def auto_y_range(self):
+        self.plot_widget.enableAutoRange(y=True)
+        self.plot_widget.autoRange()
