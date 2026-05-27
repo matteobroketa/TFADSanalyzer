@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QDoubleSpinBox,
     QStatusBar,
+    QTabWidget,
     QToolBar,
     QVBoxLayout,
     QWidget,
@@ -485,13 +486,31 @@ class MainWindow(QMainWindow):
     def _create_scatter_docks(self):
         """Create scatter plot docks on the right side."""
         # Right dock widget
-        right_dock = QDockWidget("Gating", self)
+        right_dock = QDockWidget("Analysis Inspector", self)
         right_dock.setAllowedAreas(Qt.RightDockWidgetArea)
         right_dock.setMinimumWidth(440)
         self.gating_dock = right_dock
 
-        right_widget = QWidget()
-        right_layout = QVBoxLayout(right_widget)
+        inspector_tabs = QTabWidget()
+        self.analysis_inspector_tabs = inspector_tabs
+
+        overview_tab = QWidget()
+        overview_layout = QVBoxLayout(overview_tab)
+        overview_intro = QLabel("Channel detection overview and quick quality summary.")
+        overview_intro.setWordWrap(True)
+        overview_layout.addWidget(overview_intro)
+
+        self.overview_summary_label = QLabel("No analysis yet.")
+        overview_layout.addWidget(self.overview_summary_label)
+        self.overview_labels = []
+        for ch_idx in range(3):
+            label = QLabel(f"{CHANNEL_NAMES[ch_idx]}: Detected 0, Selected 0")
+            self.overview_labels.append(label)
+            overview_layout.addWidget(label)
+        overview_layout.addStretch()
+
+        gating_tab = QWidget()
+        gating_layout = QVBoxLayout(gating_tab)
         help_label = QLabel(
             "Draw gates: click-drag rectangle in each scatter plot. "
             "Time windows: use 'Add Time Gate' in Controls, then drag the timeline region handles. "
@@ -499,7 +518,7 @@ class MainWindow(QMainWindow):
         )
         help_label.setStyleSheet("color: #ffffff;")
         help_label.setWordWrap(True)
-        right_layout.addWidget(help_label)
+        gating_layout.addWidget(help_label)
 
         # Primary gating scatter plots
         primary_group = QGroupBox("Primary Gating (Amplitude vs Width)")
@@ -520,13 +539,13 @@ class MainWindow(QMainWindow):
             panel.update_plot(np.array([]), np.array([]))
 
         primary_group.setLayout(primary_layout)
-        right_layout.addWidget(primary_group)
+        gating_layout.addWidget(primary_group)
 
         # Spacing histogram
         self.spacing_panel = SpacingHistogramPanel()
         self.spacing_panel.setMinimumHeight(240)
         self.spacing_panel.min_spacing_changed.connect(self._on_spacing_cursor_changed)
-        right_layout.addWidget(self.spacing_panel)
+        gating_layout.addWidget(self.spacing_panel)
 
         # Secondary gating
         self.secondary_group = QGroupBox("Secondary Gating (Area vs Amplitude)")
@@ -542,12 +561,42 @@ class MainWindow(QMainWindow):
         secondary_layout.addWidget(self.area_scatter)
         self.secondary_group.setLayout(secondary_layout)
         self.secondary_group.setVisible(False)
-        right_layout.addWidget(self.secondary_group)
+        gating_layout.addWidget(self.secondary_group)
+        gating_layout.addStretch()
 
-        right_layout.addStretch()
+        gating_scroll = QScrollArea()
+        gating_scroll.setWidgetResizable(True)
+        gating_scroll.setWidget(gating_tab)
+
+        secondary_tab = QWidget()
+        secondary_layout = QVBoxLayout(secondary_tab)
+        secondary_layout.addWidget(
+            QLabel("Derived metrics and secondary gating summaries will appear here.")
+        )
+        secondary_layout.addStretch()
+
+        peak_table_tab = QWidget()
+        peak_table_layout = QVBoxLayout(peak_table_tab)
+        peak_table_layout.addWidget(
+            QLabel("Peak table baseline: sortable and filterable table planned.")
+        )
+        peak_table_layout.addStretch()
+
+        performance_tab = QWidget()
+        performance_layout = QVBoxLayout(performance_tab)
+        self.performance_summary_label = QLabel("No timing data yet.")
+        performance_layout.addWidget(self.performance_summary_label)
+        performance_layout.addStretch()
+
+        inspector_tabs.addTab(overview_tab, "Overview")
+        inspector_tabs.addTab(gating_scroll, "Gating")
+        inspector_tabs.addTab(secondary_tab, "Secondary/Derived")
+        inspector_tabs.addTab(peak_table_tab, "Peak Table")
+        inspector_tabs.addTab(performance_tab, "Performance")
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setWidget(right_widget)
+        scroll.setWidget(inspector_tabs)
         right_dock.setWidget(scroll)
         self.addDockWidget(Qt.RightDockWidgetArea, right_dock)
 
@@ -657,6 +706,7 @@ class MainWindow(QMainWindow):
         self.spacing_panel.update_histogram(
             np.array([]), float(self.min_spacing_spin.value())
         )
+        self._update_overview_labels(summary=None, timings=None)
 
     def _on_run_analysis(self):
         """Run peak detection analysis."""
@@ -693,23 +743,108 @@ class MainWindow(QMainWindow):
         """Update status with the current analysis stage."""
         self.status_bar.showMessage(text)
 
-    def _on_analysis_finished(self, peak_results: list):
+    def _on_analysis_finished(self, peak_results):
         """Handle analysis completion."""
-        self._peak_results = peak_results
+        summary = {}
+        timings = {}
+        channel_results = peak_results
+        if isinstance(peak_results, dict):
+            channel_results = peak_results.get("channels", [])
+            summary = peak_results.get("summary", {})
+            timings = peak_results.get("timings", {})
+        self._peak_results = [
+            self._normalize_channel_result(ch_result) for ch_result in channel_results
+        ]
         self.run_button.setEnabled(True)
         self.action_run_analysis.setEnabled(True)
 
         # Mark peaks on timeline
-        self.timeline.mark_peaks(peak_results)
+        self.timeline.mark_peaks(self._peak_results)
 
         # Apply gates
         self._update_gating()
+        self._update_overview_labels(summary=summary, timings=timings)
 
-        total_peaks = sum(len(r["peak_idx"]) for r in peak_results)
+        total_peaks = sum(len(r["peak_idx"]) for r in self._peak_results)
         self.status_bar.showMessage(
             f"Analysis complete: {total_peaks} peaks detected. "
             "Adjust gates by dragging rectangles in the right-side scatter plots."
         )
+
+    def _normalize_channel_result(self, ch_result: dict) -> dict[str, np.ndarray]:
+        """Normalize channel result payloads across legacy and v2 schemas."""
+        peak_idx = np.asarray(ch_result.get("peak_idx", np.array([], dtype=np.int32)))
+        width_ms = np.asarray(ch_result.get("width_ms", np.array([], dtype=np.float32)))
+        height_v = np.asarray(
+            ch_result.get("height_V", ch_result.get("amplitude", np.array([])))
+        )
+        area_vms = np.asarray(
+            ch_result.get("area_Vms", ch_result.get("area", np.array([])))
+        )
+        prominence_v = np.asarray(
+            ch_result.get("prominence_V", np.array([], dtype=np.float32))
+        )
+        start_idx = np.asarray(
+            ch_result.get("start_idx", np.array([], dtype=np.int32)), dtype=np.int32
+        )
+        end_idx = np.asarray(
+            ch_result.get("end_idx", np.array([], dtype=np.int32)), dtype=np.int32
+        )
+        left_base_idx = np.asarray(
+            ch_result.get("left_base_idx", np.array([], dtype=np.int32)), dtype=np.int32
+        )
+        right_base_idx = np.asarray(
+            ch_result.get("right_base_idx", np.array([], dtype=np.int32)),
+            dtype=np.int32,
+        )
+        return {
+            "peak_idx": peak_idx.astype(np.int32, copy=False),
+            "width_ms": width_ms.astype(np.float32, copy=False),
+            "height_V": height_v.astype(np.float32, copy=False),
+            "area_Vms": area_vms.astype(np.float32, copy=False),
+            "prominence_V": prominence_v.astype(np.float32, copy=False),
+            "start_idx": start_idx,
+            "end_idx": end_idx,
+            "left_base_idx": left_base_idx,
+            "right_base_idx": right_base_idx,
+            "amplitude": height_v.astype(np.float32, copy=False),
+            "area": area_vms.astype(np.float32, copy=False),
+        }
+
+    def _update_overview_labels(self, summary: Optional[dict], timings: Optional[dict]):
+        """Update overview/performance summaries after analysis."""
+        total_detected = 0
+        for ch_idx in range(3):
+            detected = 0
+            selected = 0
+            median_height_text = "n/a"
+            if ch_idx < len(self._peak_results):
+                ch_result = self._peak_results[ch_idx]
+                detected = int(len(ch_result["peak_idx"]))
+                total_detected += detected
+                if ch_idx < len(self._masks):
+                    selected = int(np.sum(self._masks[ch_idx]))
+                heights = np.asarray(
+                    ch_result.get("height_V", ch_result.get("amplitude", np.array([])))
+                )
+                if heights.size > 0:
+                    median_height_text = f"{float(np.median(heights)):.3f} V"
+            self.overview_labels[ch_idx].setText(
+                f"{CHANNEL_NAMES[ch_idx]}: Detected {detected}, Selected {selected}, "
+                f"Median Height {median_height_text}"
+            )
+
+        rejected_total = 0
+        if isinstance(summary, dict):
+            rejected_total = int(summary.get("rejections", {}).get("total", 0))
+        self.overview_summary_label.setText(
+            f"Total Detected {total_detected} | Rejected {rejected_total}"
+        )
+
+        total_s = 0.0
+        if isinstance(timings, dict):
+            total_s = float(timings.get("total_s", 0.0))
+        self.performance_summary_label.setText(f"Total analysis time: {total_s:.3f}s")
 
     def _on_analysis_error(self, msg: str):
         """Handle analysis error."""
