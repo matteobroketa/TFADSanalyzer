@@ -63,7 +63,7 @@ Issues = "https://github.com/matteobroketa/TFADSanalyzer/issues"
 tfads = "tfads.app:main"
 
 [tool.setuptools]
-packages = ["tfads", "tfads.io", "tfads.peaks", "tfads.gating", "tfads.ui", "tfads.viz", "tfads.settings"]
+packages = ["tfads", "tfads.analysis", "tfads.io", "tfads.peaks", "tfads.gating", "tfads.ui", "tfads.viz", "tfads.settings"]
 
 [tool.setuptools.dynamic]
 version = {attr = "tfads.__version__"}

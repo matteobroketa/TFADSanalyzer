@@ -15,8 +15,13 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
+from tfads.analysis import (
+    DetectorConfig,
+    DetectorPreset,
+    resolve_detector_config,
+)
+from tfads.peaks.engine_v2 import detect_peaks_v2
 from tfads.io.loader import load_trace
-from tfads.peaks.detect import detect_peaks_channel
 from tfads.gating.engine import apply_gating
 
 
@@ -97,23 +102,18 @@ def detect_peaks(
             - "start_idx": np.ndarray of start sample indices
             - "end_idx": np.ndarray of end sample indices
     """
-    if thresh_low is None:
-        thresh_low = thresh_up - 0.01
-
-    n_channels = data.shape[0]
-    results = []
-
-    for ch in range(n_channels):
-        result = detect_peaks_channel(
-            signal=data[ch],
-            fs=fs,
-            thresh_up=np.float32(thresh_up),
-            thresh_low=np.float32(thresh_low),
-            min_spacing_ms=np.float32(min_spacing_ms),
-        )
-        results.append(result)
-
-    return results
+    _ = thresh_low  # Deprecated compatibility arg; v2 uses prominence/distance.
+    min_peak_distance_samples = max(1, int(round(min_spacing_ms * fs / 1000.0)))
+    config = resolve_detector_config(
+        DetectorPreset.BALANCED,
+        overrides=DetectorConfig(
+            name="api-balanced",
+            prominence_min=float(thresh_up),
+            min_peak_distance_samples=min_peak_distance_samples,
+        ),
+    )
+    result = detect_peaks_v2(data=data, fs=fs, config=config)
+    return result["channels"]
 
 
 def apply_gates(
@@ -148,10 +148,14 @@ def apply_gates(
     """
     masks = []
     for ch_result in peak_results:
+        amplitude = ch_result.get("height_V", ch_result.get("amplitude"))
+        area = ch_result.get("area_Vms", ch_result.get("area"))
+        if amplitude is None or area is None:
+            raise KeyError("Peak result must include amplitude/area or height_V/area_Vms")
         mask = apply_gating(
-            amplitude=ch_result["amplitude"],
+            amplitude=amplitude,
             width_ms=ch_result["width_ms"],
-            area=ch_result["area"],
+            area=area,
             amp_min=amp_min,
             amp_max=amp_max,
             width_min=width_min,
@@ -201,6 +205,10 @@ def export_results(
 
     for ch_idx, ch_result in enumerate(peak_results):
         n_peaks = len(ch_result["peak_idx"])
+        height = ch_result.get("height_V", ch_result.get("amplitude"))
+        area = ch_result.get("area_Vms", ch_result.get("area"))
+        if height is None or area is None:
+            raise KeyError("Peak result must include amplitude/area or height_V/area_Vms")
         for i in range(n_peaks):
             row = {
                 "channel": (
@@ -212,10 +220,14 @@ def export_results(
                 "start_index": int(ch_result["start_idx"][i]),
                 "end_index": int(ch_result["end_idx"][i]),
                 "time_ms": float(ch_result["peak_idx"][i] / fs * 1000 * time_scale),
-                "amplitude_V": float(ch_result["amplitude"][i]),
+                "height_V": float(height[i]),
                 "width_ms": float(ch_result["width_ms"][i]),
-                "area_Vms": float(ch_result["area"][i]),
+                "area_Vms": float(area[i]),
             }
+            if "prominence_V" in ch_result:
+                row["prominence_V"] = float(ch_result["prominence_V"][i])
+            # Legacy alias retained for compatibility.
+            row["amplitude_V"] = row["height_V"]
             if masks and ch_idx < len(masks):
                 row["selected"] = bool(masks[ch_idx][i])
             rows.append(row)

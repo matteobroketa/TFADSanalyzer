@@ -1,160 +1,33 @@
-"""Peak detection using Numba JIT for LabVIEW-compatible processing."""
+"""Legacy peak-detection compatibility wrapper.
+
+Deprecated module: routes to the v2 SciPy detector.
+"""
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
-from numba import njit
+
+from tfads.analysis import DetectorConfig, DetectorPreset, resolve_detector_config
+from tfads.peaks.engine_v2 import detect_peaks_channel_v2
 
 
-@njit(cache=True)
-def _grow_int32(arr: np.ndarray, needed: int, max_cap: int) -> np.ndarray:
-    """Grow int32 array capacity up to max_cap."""
-    current = arr.shape[0]
-    if needed <= current:
-        return arr
-    new_cap = current * 2
-    if new_cap < needed:
-        new_cap = needed
-    if new_cap > max_cap:
-        new_cap = max_cap
-    if new_cap <= current:
-        return arr
-    out = np.empty(new_cap, dtype=np.int32)
-    out[:current] = arr
-    return out
-
-
-@njit(cache=True)
-def _grow_float32(arr: np.ndarray, needed: int, max_cap: int) -> np.ndarray:
-    """Grow float32 array capacity up to max_cap."""
-    current = arr.shape[0]
-    if needed <= current:
-        return arr
-    new_cap = current * 2
-    if new_cap < needed:
-        new_cap = needed
-    if new_cap > max_cap:
-        new_cap = max_cap
-    if new_cap <= current:
-        return arr
-    out = np.empty(new_cap, dtype=np.float32)
-    out[:current] = arr
-    return out
-
-
-@njit(cache=True)
-def detect_peaks_core(
-    signal: np.ndarray,
-    fs: float,
-    thresh_up: np.float32,
-    thresh_low: np.float32,
-    min_spacing_ms: np.float32,
-) -> tuple:
-    """Core peak detection algorithm (Numba JIT)."""
-    min_spacing = int(min_spacing_ms * fs / 1000.0)
-    n = signal.shape[0]
-
-    # Adaptive pre-allocation to avoid huge memory spikes on long traces.
-    max_possible = max(n // 2 + 1, 1)
-    spacing_for_estimate = min_spacing if min_spacing > 0 else 1
-    estimated = n // spacing_for_estimate + 8
-    init_cap = estimated
-    if init_cap < 1024:
-        init_cap = 1024
-    if init_cap > 1_000_000:
-        init_cap = 1_000_000
-    if init_cap > max_possible:
-        init_cap = max_possible
-    if init_cap < 1:
-        init_cap = 1
-
-    peaks_idx = np.empty(init_cap, dtype=np.int32)
-    amp = np.empty(init_cap, dtype=np.float32)
-    width_ms = np.empty(init_cap, dtype=np.float32)
-    area = np.empty(init_cap, dtype=np.float32)
-    start_idx = np.empty(init_cap, dtype=np.int32)
-    end_idx = np.empty(init_cap, dtype=np.int32)
-
-    peak_count = 0
-    last_peak_start = -min_spacing
-    width_scale = np.float32(1000.0 / fs)
-    area_scale = np.float32(500.0 / fs)  # 0.5 * 1000 / fs
-
-    i = 0
-    while i < n:
-        # Find rising edge above thresh_up
-        if signal[i] > thresh_up:
-            start = i
-
-            # Find falling edge below thresh_low
-            while i < n and signal[i] > thresh_low:
-                i += 1
-            end = i - 1
-
-            # Skip incomplete peaks (touching start/end of trace)
-            if start == 0 or end == n - 1:
-                continue
-
-            # Enforce minimum spacing
-            if start - last_peak_start < min_spacing:
-                continue
-
-            # Locate maximum within [start, end]
-            max_idx = start
-            max_val = signal[start]
-            for j in range(start + 1, end + 1):
-                if signal[j] > max_val:
-                    max_val = signal[j]
-                    max_idx = j
-
-            # Width in ms
-            width = np.float32(end - start) * width_scale
-
-            # Area using trapezoidal rule (V·ms)
-            area_val = np.float32(0.0)
-            for j in range(start, end):
-                area_val += (signal[j] + signal[j + 1]) * area_scale
-
-            if peak_count >= peaks_idx.shape[0]:
-                needed = peak_count + 1
-                peaks_idx = _grow_int32(peaks_idx, needed, max_possible)
-                amp = _grow_float32(amp, needed, max_possible)
-                width_ms = _grow_float32(width_ms, needed, max_possible)
-                area = _grow_float32(area, needed, max_possible)
-                start_idx = _grow_int32(start_idx, needed, max_possible)
-                end_idx = _grow_int32(end_idx, needed, max_possible)
-
-            peaks_idx[peak_count] = np.int32(max_idx)
-            amp[peak_count] = np.float32(max_val)
-            width_ms[peak_count] = width
-            area[peak_count] = area_val
-            start_idx[peak_count] = np.int32(start)
-            end_idx[peak_count] = np.int32(end)
-            peak_count += 1
-
-            last_peak_start = start
-        else:
-            i += 1
-
-    # Trim to actual count
-    if peak_count == 0:
-        return (
-            np.empty(0, dtype=np.int32),
-            np.empty(0, dtype=np.float32),
-            np.empty(0, dtype=np.float32),
-            np.empty(0, dtype=np.float32),
-            np.empty(0, dtype=np.int32),
-            np.empty(0, dtype=np.int32),
-        )
-
-    return (
-        peaks_idx[:peak_count],
-        amp[:peak_count],
-        width_ms[:peak_count],
-        area[:peak_count],
-        start_idx[:peak_count],
-        end_idx[:peak_count],
-    )
+def _empty_peak_result() -> dict[str, np.ndarray]:
+    """Return an empty legacy-compatible payload."""
+    return {
+        "peak_idx": np.empty(0, dtype=np.int32),
+        "amplitude": np.empty(0, dtype=np.float32),
+        "width_ms": np.empty(0, dtype=np.float32),
+        "area": np.empty(0, dtype=np.float32),
+        "start_idx": np.empty(0, dtype=np.int32),
+        "end_idx": np.empty(0, dtype=np.int32),
+        "height_V": np.empty(0, dtype=np.float32),
+        "area_Vms": np.empty(0, dtype=np.float32),
+        "prominence_V": np.empty(0, dtype=np.float32),
+        "left_base_idx": np.empty(0, dtype=np.int32),
+        "right_base_idx": np.empty(0, dtype=np.int32),
+    }
 
 
 def detect_peaks_channel(
@@ -163,39 +36,46 @@ def detect_peaks_channel(
     thresh_up: np.float32,
     thresh_low: np.float32,
     min_spacing_ms: np.float32,
-) -> dict:
-    """Detect peaks in a single channel."""
+) -> dict[str, np.ndarray]:
+    """Detect peaks in a single channel using v2 detection.
+
+    Notes
+    -----
+    `thresh_low` is retained only for API compatibility and is ignored by v2.
+    """
+    warnings.warn(
+        "tfads.peaks.detect.detect_peaks_channel is deprecated; "
+        "use tfads.peaks.engine_v2.detect_peaks_channel_v2 instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+
+    _ = thresh_low
     signal_f32 = np.asarray(signal, dtype=np.float32)
     if signal_f32.size == 0:
         return _empty_peak_result()
 
-    # Fast exits for channels that can never produce complete peaks.
-    if float(np.max(signal_f32)) <= float(thresh_up):
-        return _empty_peak_result()
-    if float(np.min(signal_f32)) > float(thresh_low):
-        return _empty_peak_result()
-
-    result = detect_peaks_core(
-        signal_f32, np.float64(fs), thresh_up, thresh_low, min_spacing_ms
+    min_peak_distance_samples = max(1, int(round(float(min_spacing_ms) * fs / 1000.0)))
+    config = resolve_detector_config(
+        DetectorPreset.BALANCED,
+        overrides=DetectorConfig(
+            name="legacy-wrapper",
+            prominence_min=float(thresh_up),
+            min_peak_distance_samples=min_peak_distance_samples,
+        ),
     )
+    v2 = detect_peaks_channel_v2(signal=signal_f32, fs=fs, config=config)
 
     return {
-        "peak_idx": result[0],
-        "amplitude": result[1],
-        "width_ms": result[2],
-        "area": result[3],
-        "start_idx": result[4],
-        "end_idx": result[5],
-    }
-
-
-def _empty_peak_result() -> dict:
-    """Return empty peak result payload."""
-    return {
-        "peak_idx": np.empty(0, dtype=np.int32),
-        "amplitude": np.empty(0, dtype=np.float32),
-        "width_ms": np.empty(0, dtype=np.float32),
-        "area": np.empty(0, dtype=np.float32),
-        "start_idx": np.empty(0, dtype=np.int32),
-        "end_idx": np.empty(0, dtype=np.int32),
+        "peak_idx": v2["peak_idx"],
+        "amplitude": v2["height_V"],
+        "width_ms": v2["width_ms"],
+        "area": v2["area_Vms"],
+        "start_idx": v2["start_idx"],
+        "end_idx": v2["end_idx"],
+        "height_V": v2["height_V"],
+        "area_Vms": v2["area_Vms"],
+        "prominence_V": v2["prominence_V"],
+        "left_base_idx": v2["left_base_idx"],
+        "right_base_idx": v2["right_base_idx"],
     }

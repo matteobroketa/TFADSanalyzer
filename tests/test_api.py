@@ -72,6 +72,8 @@ class TestAPI:
 
         assert len(results) == 3
         assert len(results[0]["peak_idx"]) >= 1
+        assert "height_V" in results[0]
+        assert "prominence_V" in results[0]
 
     def test_apply_gates_api(self):
         """Test gating via API."""
@@ -124,13 +126,13 @@ class TestAPI:
         assert "width_ms" in df.columns
 
     def test_export_results_dataframe(self):
-        """Test exporting returns DataFrame when no path."""
+        """Test exporting returns DataFrame with v2 columns when no path."""
         peak_results = [
             {
                 "peak_idx": np.array([100], dtype=np.int32),
-                "amplitude": np.array([0.2], dtype=np.float32),
+                "height_V": np.array([0.2], dtype=np.float32),
                 "width_ms": np.array([1.0], dtype=np.float32),
-                "area": np.array([0.5], dtype=np.float32),
+                "area_Vms": np.array([0.5], dtype=np.float32),
                 "start_idx": np.array([90], dtype=np.int32),
                 "end_idx": np.array([110], dtype=np.int32),
             }
@@ -140,7 +142,9 @@ class TestAPI:
 
         assert df is not None
         assert len(df) == 1
-        assert np.isclose(df.iloc[0]["amplitude_V"], 0.2, atol=1e-6)
+        assert "height_V" in df.columns
+        assert "area_Vms" in df.columns
+        assert np.isclose(df.iloc[0]["height_V"], 0.2, atol=1e-6)
 
     def test_export_results_applies_time_scale(self):
         """Test exported times honor requested time_scale."""
