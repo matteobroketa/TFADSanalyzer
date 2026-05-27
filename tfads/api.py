@@ -169,7 +169,9 @@ def apply_gates(
         amplitude = ch_result.get("height_V", ch_result.get("amplitude"))
         area = ch_result.get("area_Vms", ch_result.get("area"))
         if amplitude is None or area is None:
-            raise KeyError("Peak result must include amplitude/area or height_V/area_Vms")
+            raise KeyError(
+                "Peak result must include amplitude/area or height_V/area_Vms"
+            )
         mask = apply_gating(
             amplitude=amplitude,
             width_ms=ch_result["width_ms"],
@@ -191,6 +193,8 @@ def export_results(
     masks: Optional[list[np.ndarray]] = None,
     fs: float = 10_000_000,
     time_scale: float = 1.0,
+    detector_preset: str = "balanced",
+    processing_version: str = "2.0.0",
     output_path: Optional[str | Path] = None,
     format: str = "csv",
 ) -> Optional[pd.DataFrame]:
@@ -206,6 +210,10 @@ def export_results(
         Sampling frequency in Hz (for time conversion).
     time_scale : float
         Multiplier applied to exported time columns to match timeline scaling.
+    detector_preset : str
+        Detector preset label exported for reproducibility metadata.
+    processing_version : str
+        Processing/schema version exported for reproducibility metadata.
     output_path : str or Path, optional
         If provided, saves the table to this path.
     format : str
@@ -226,7 +234,14 @@ def export_results(
         height = ch_result.get("height_V", ch_result.get("amplitude"))
         area = ch_result.get("area_Vms", ch_result.get("area"))
         if height is None or area is None:
-            raise KeyError("Peak result must include amplitude/area or height_V/area_Vms")
+            raise KeyError(
+                "Peak result must include amplitude/area or height_V/area_Vms"
+            )
+        start_idx = ch_result.get("start_idx", ch_result["peak_idx"])
+        end_idx = ch_result.get("end_idx", ch_result["peak_idx"])
+        prominence = ch_result.get("prominence_V")
+        left_base_idx = ch_result.get("left_base_idx")
+        right_base_idx = ch_result.get("right_base_idx")
         for i in range(n_peaks):
             row = {
                 "channel": (
@@ -235,22 +250,51 @@ def export_results(
                     else f"CH-{ch_idx}"
                 ),
                 "peak_index": int(ch_result["peak_idx"][i]),
-                "start_index": int(ch_result["start_idx"][i]),
-                "end_index": int(ch_result["end_idx"][i]),
+                "start_index": int(start_idx[i]),
+                "end_index": int(end_idx[i]),
                 "time_ms": float(ch_result["peak_idx"][i] / fs * 1000 * time_scale),
                 "height_V": float(height[i]),
                 "width_ms": float(ch_result["width_ms"][i]),
                 "area_Vms": float(area[i]),
+                "prominence_V": (
+                    float(prominence[i]) if prominence is not None else np.nan
+                ),
+                "left_base_index": (
+                    int(left_base_idx[i]) if left_base_idx is not None else np.nan
+                ),
+                "right_base_index": (
+                    int(right_base_idx[i]) if right_base_idx is not None else np.nan
+                ),
+                "detector_preset": str(detector_preset),
+                "processing_version": str(processing_version),
             }
-            if "prominence_V" in ch_result:
-                row["prominence_V"] = float(ch_result["prominence_V"][i])
             # Legacy alias retained for compatibility.
             row["amplitude_V"] = row["height_V"]
-            if masks and ch_idx < len(masks):
+            if masks and ch_idx < len(masks) and i < len(masks[ch_idx]):
                 row["selected"] = bool(masks[ch_idx][i])
+            else:
+                row["selected"] = True
             rows.append(row)
 
     df = pd.DataFrame(rows)
+    export_columns = [
+        "channel",
+        "peak_index",
+        "start_index",
+        "end_index",
+        "time_ms",
+        "height_V",
+        "amplitude_V",
+        "width_ms",
+        "area_Vms",
+        "prominence_V",
+        "left_base_index",
+        "right_base_index",
+        "selected",
+        "detector_preset",
+        "processing_version",
+    ]
+    df = df.reindex(columns=export_columns)
 
     if output_path is not None:
         output_path = Path(output_path)

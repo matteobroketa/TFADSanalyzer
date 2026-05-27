@@ -210,3 +210,61 @@ class TestAPI:
         assert df is not None
         assert len(df) == 1
         assert np.isclose(df.iloc[0]["time_ms"], 300.0, atol=1e-9)
+
+    def test_export_results_v2_schema_includes_reproducibility_columns(self):
+        """Test v2 export includes reproducibility metadata and v2 metrics."""
+        peak_results = [
+            {
+                "peak_idx": np.array([100], dtype=np.int32),
+                "height_V": np.array([0.2], dtype=np.float32),
+                "width_ms": np.array([1.0], dtype=np.float32),
+                "area_Vms": np.array([0.5], dtype=np.float32),
+                "prominence_V": np.array([0.15], dtype=np.float32),
+                "left_base_idx": np.array([80], dtype=np.int32),
+                "right_base_idx": np.array([120], dtype=np.int32),
+                "start_idx": np.array([90], dtype=np.int32),
+                "end_idx": np.array([110], dtype=np.int32),
+            }
+        ]
+        masks = [np.array([True], dtype=bool)]
+
+        df = export_results(
+            peak_results,
+            masks=masks,
+            fs=10_000_000,
+            detector_preset="conservative",
+            processing_version="2.0.0",
+        )
+
+        assert "detector_preset" in df.columns
+        assert "processing_version" in df.columns
+        assert "prominence_V" in df.columns
+        assert "left_base_index" in df.columns
+        assert "right_base_index" in df.columns
+        assert df.iloc[0]["detector_preset"] == "conservative"
+        assert df.iloc[0]["processing_version"] == "2.0.0"
+        assert bool(df.iloc[0]["selected"]) is True
+        assert int(df.iloc[0]["left_base_index"]) == 80
+        assert int(df.iloc[0]["right_base_index"]) == 120
+
+    def test_export_results_v2_schema_is_stable_for_legacy_inputs(self):
+        """Test export keeps v2 schema columns even with legacy peak payloads."""
+        peak_results = [
+            {
+                "peak_idx": np.array([100], dtype=np.int32),
+                "amplitude": np.array([0.2], dtype=np.float32),
+                "width_ms": np.array([1.0], dtype=np.float32),
+                "area": np.array([0.5], dtype=np.float32),
+                "start_idx": np.array([90], dtype=np.int32),
+                "end_idx": np.array([110], dtype=np.int32),
+            }
+        ]
+
+        df = export_results(peak_results, fs=10_000_000)
+
+        assert "prominence_V" in df.columns
+        assert "left_base_index" in df.columns
+        assert "right_base_index" in df.columns
+        assert "detector_preset" in df.columns
+        assert "processing_version" in df.columns
+        assert np.isnan(df.iloc[0]["prominence_V"])

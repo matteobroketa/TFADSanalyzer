@@ -30,11 +30,11 @@ python -m tfads.app
 - Select a CSV/TSV, Excel, FCS, binary (.bin/.dat), HDF5 (.h5/.hdf5), or TDMS (.tdms) file
 - The data will appear in the Timeline View
 
-### 2. Setting Thresholds
+### 2. Setting Detection Controls
 
 - In the Controls Panel, adjust:
-  - **Threshold Up (V)**: Upper threshold for peak detection
-  - **Threshold Low (V)**: Lower threshold for hysteresis
+  - **Threshold Up (V)**: Prominence proxy used by the v2 detector
+  - **Threshold Low (V)**: Legacy compatibility field (ignored in v2; deprecated)
   - **Auto From Primary PMT**: Sets thresholds from channel statistics
   - **Min Spacing (ms)**: Minimum distance between peaks
 - Or drag the orange threshold lines directly on the Timeline
@@ -80,6 +80,14 @@ python -m tfads.app
 - **Peaks to Excel**: `File > Export Peaks (Excel)` or `Ctrl+Shift+E`
 - **Figures to PNG**: `File > Export Figures`
 - **Session**: `File > Save Session` / `Load Session`
+
+Peak exports now use a stable v2 schema with reproducibility metadata:
+- Core metrics: `height_V`, `width_ms`, `area_Vms`, `prominence_V`
+- Index columns: `peak_index`, `start_index`, `end_index`, `left_base_index`, `right_base_index`
+- Reproducibility columns: `detector_preset`, `processing_version`
+- Selection state: `selected`
+
+Legacy peak payloads are still accepted by the API and mapped into v2 columns.
 
 ## Data Formats
 
