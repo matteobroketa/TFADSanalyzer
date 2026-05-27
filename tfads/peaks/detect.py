@@ -54,6 +54,8 @@ def detect_peaks_channel(
     _ = thresh_low
     if not np.isfinite(fs) or fs <= 0.0:
         raise ValueError("fs must be a positive finite float")
+    if not np.isfinite(thresh_up) or thresh_up <= 0.0:
+        raise ValueError("thresh_up must be a positive finite float")
     if not np.isfinite(min_spacing_ms) or min_spacing_ms <= 0.0:
         raise ValueError("min_spacing_ms must be a positive finite float")
     signal_f32 = np.asarray(signal, dtype=np.float32)

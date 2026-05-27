@@ -110,6 +110,17 @@ class TestAPI:
         ):
             detect_peaks(data, 10_000_000, thresh_up=0.1, min_spacing_ms=bad_spacing)
 
+    @pytest.mark.parametrize("bad_thresh_up", [np.nan, np.inf])
+    def test_detect_peaks_rejects_non_finite_thresh_up(self, bad_thresh_up):
+        """Test API rejects non-finite thresh_up values with clear error."""
+        data = np.zeros((3, 5000), dtype=np.float32)
+        data[0, 2500] = 0.5
+
+        with pytest.raises(
+            ValueError, match="thresh_up must be a positive finite float"
+        ):
+            detect_peaks(data, 10_000_000, thresh_up=bad_thresh_up, min_spacing_ms=0.1)
+
     def test_apply_gates_api(self):
         """Test gating via API."""
         peak_results = [

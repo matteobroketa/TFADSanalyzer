@@ -44,3 +44,21 @@ def test_detector_config_validate_rejects_invalid_min_peak_distance_samples():
 
     with pytest.raises(ValueError, match="min_peak_distance_samples"):
         cfg.validate()
+
+
+@pytest.mark.parametrize("bad_prominence", [float("nan"), float("inf")])
+def test_detector_config_validate_rejects_non_finite_prominence(bad_prominence):
+    """prominence_min must be finite."""
+    cfg = DetectorConfig(prominence_min=bad_prominence)
+
+    with pytest.raises(ValueError, match="prominence_min"):
+        cfg.validate()
+
+
+@pytest.mark.parametrize("bad_rel_height", [float("nan"), float("inf")])
+def test_detector_config_validate_rejects_non_finite_rel_height(bad_rel_height):
+    """rel_height must be finite."""
+    cfg = DetectorConfig(rel_height=bad_rel_height)
+
+    with pytest.raises(ValueError, match="rel_height"):
+        cfg.validate()

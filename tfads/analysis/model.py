@@ -1,5 +1,6 @@
 """Analysis model primitives for detector preset resolution."""
 
+import math
 from dataclasses import dataclass, fields, replace
 from enum import Enum
 
@@ -23,10 +24,14 @@ class DetectorConfig:
 
     def validate(self) -> None:
         """Validate field bounds for detector configuration."""
+        if not math.isfinite(self.prominence_min):
+            raise ValueError("prominence_min must be finite")
         if self.prominence_min <= 0:
             raise ValueError("prominence_min must be > 0")
         if self.min_peak_distance_samples < 1:
             raise ValueError("min_peak_distance_samples must be >= 1")
+        if not math.isfinite(self.rel_height):
+            raise ValueError("rel_height must be finite")
         if not (0 < self.rel_height < 1):
             raise ValueError("rel_height must be strictly between 0 and 1")
 
