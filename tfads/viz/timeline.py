@@ -97,6 +97,32 @@ def _normalize_channel_display(
     return cfg
 
 
+def _sample_visible_peaks(
+    idx: np.ndarray,
+    amp: np.ndarray,
+    prominence: np.ndarray | None = None,
+    max_markers: int = 5000,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Limit visible markers, preferring highest-prominence candidates."""
+    idx_arr = np.asarray(idx, dtype=np.int32)
+    amp_arr = np.asarray(amp, dtype=np.float32)
+    limit = int(max_markers)
+
+    if limit < 1 or idx_arr.size == 0:
+        return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
+    if idx_arr.size <= limit:
+        return idx_arr, amp_arr
+
+    prom = None if prominence is None else np.asarray(prominence, dtype=np.float32)
+    if prom is None or prom.size != idx_arr.size:
+        step = int(np.ceil(idx_arr.size / limit))
+        return idx_arr[::step], amp_arr[::step]
+
+    keep = np.argpartition(prom, -limit)[-limit:]
+    keep.sort()
+    return idx_arr[keep], amp_arr[keep]
+
+
 class TimelineView(QWidget):
     """Interactive timeline view for raw voltage traces."""
 
@@ -113,6 +139,10 @@ class TimelineView(QWidget):
         self._time_gate_ranges: list[tuple[float, float]] = []
         self._suppress_time_gate_signal = False
         self._peak_results: list[dict] = []
+        self._show_baseline_overlay = False
+        self._show_boundaries_overlay = False
+        self._baseline_curves: dict[int, pg.PlotDataItem] = {}
+        self._boundary_scatters: dict[int, pg.ScatterPlotItem] = {}
         self._fs = 10_000_000.0
         self._n_samples = 0
         self._time_scale = 1.0
@@ -215,6 +245,8 @@ class TimelineView(QWidget):
         self._threshold_lines = {}
         self._peak_scatters = {}
         self._peak_results = []
+        self._baseline_curves = {}
+        self._boundary_scatters = {}
         self._time_gate_regions = []
         self._time_gate_ranges = []
 
@@ -392,6 +424,12 @@ class TimelineView(QWidget):
         for scatter in self._peak_scatters.values():
             self.plot_widget.removeItem(scatter)
         self._peak_scatters = {}
+        for curve in self._baseline_curves.values():
+            self.plot_widget.removeItem(curve)
+        self._baseline_curves = {}
+        for scatter in self._boundary_scatters.values():
+            self.plot_widget.removeItem(scatter)
+        self._boundary_scatters = {}
 
         for ch_idx in range(len(peak_results)):
             style = self._channel_display.get(ch_idx, {})
@@ -407,7 +445,59 @@ class TimelineView(QWidget):
             self.plot_widget.addItem(scatter)
             self._peak_scatters[ch_idx] = scatter
 
+        self._sync_overlay_items()
         self._update_visible_peak_markers()
+
+    def set_show_baseline_overlay(self, show: bool):
+        """Enable/disable optional baseline overlay rendering."""
+        self._show_baseline_overlay = bool(show)
+        self._sync_overlay_items()
+        self._update_visible_peak_markers()
+
+    def set_show_boundaries_overlay(self, show: bool):
+        """Enable/disable optional peak-boundary overlay rendering."""
+        self._show_boundaries_overlay = bool(show)
+        self._sync_overlay_items()
+        self._update_visible_peak_markers()
+
+    def _sync_overlay_items(self):
+        for curve in self._baseline_curves.values():
+            self.plot_widget.removeItem(curve)
+        self._baseline_curves = {}
+        for scatter in self._boundary_scatters.values():
+            self.plot_widget.removeItem(scatter)
+        self._boundary_scatters = {}
+
+        if not self._peak_results or not self._peak_scatters:
+            return
+
+        for ch_idx in self._peak_scatters:
+            style = self._channel_display.get(ch_idx, {})
+            color = self._make_color(
+                style.get("color", "#ffffff"), style.get("opacity", 1.0)
+            )
+            if self._show_baseline_overlay:
+                ch_result = self._peak_results[ch_idx]
+                baseline = np.asarray(
+                    ch_result.get("baseline_V", ch_result.get("baseline", [])),
+                    dtype=np.float32,
+                )
+                if baseline.size == self._n_samples and baseline.size > 0:
+                    curve = pg.PlotDataItem(
+                        x=np.arange(baseline.size, dtype=np.float32),
+                        y=baseline,
+                        pen=pg.mkPen(color, width=1, style=Qt.DashLine),
+                    )
+                    curve.setZValue(25)
+                    curve.setClipToView(True)
+                    self.plot_widget.addItem(curve)
+                    self._baseline_curves[ch_idx] = curve
+            if self._show_boundaries_overlay:
+                brush = pg.mkBrush(color)
+                scatter = pg.ScatterPlotItem(size=3, pen=None, brush=brush)
+                scatter.setZValue(45)
+                self.plot_widget.addItem(scatter)
+                self._boundary_scatters[ch_idx] = scatter
 
     def _on_x_range_changed(self, _view_box, _range):
         if self._peak_results:
@@ -427,19 +517,51 @@ class TimelineView(QWidget):
         for ch_idx, scatter in self._peak_scatters.items():
             ch_result = self._peak_results[ch_idx]
             peak_idx = np.asarray(ch_result.get("peak_idx", []), dtype=np.int32)
-            amplitude = np.asarray(ch_result.get("amplitude", []), dtype=np.float32)
+            amplitude = np.asarray(
+                ch_result.get("height_V", ch_result.get("amplitude", [])),
+                dtype=np.float32,
+            )
+            prominence = np.asarray(ch_result.get("prominence_V", []), dtype=np.float32)
             if peak_idx.size == 0:
                 scatter.setData([], [])
+                if ch_idx in self._boundary_scatters:
+                    self._boundary_scatters[ch_idx].setData([], [])
                 continue
             left = int(np.searchsorted(peak_idx, i0, side="left"))
             right = int(np.searchsorted(peak_idx, i1, side="right"))
             vis_idx = peak_idx[left:right]
             vis_amp = amplitude[left:right]
-            if vis_idx.size > max_markers:
-                step = int(np.ceil(vis_idx.size / max_markers))
-                vis_idx = vis_idx[::step]
-                vis_amp = vis_amp[::step]
-            scatter.setData(x=vis_idx.astype(np.float32), y=vis_amp.astype(np.float32))
+            vis_prom = prominence[left:right] if prominence.size == peak_idx.size else None
+            sampled_idx, sampled_amp = _sample_visible_peaks(
+                vis_idx,
+                vis_amp,
+                vis_prom,
+                max_markers=max_markers,
+            )
+            scatter.setData(
+                x=sampled_idx.astype(np.float32),
+                y=sampled_amp.astype(np.float32),
+            )
+
+            if ch_idx not in self._boundary_scatters:
+                continue
+            start_idx = np.asarray(ch_result.get("start_idx", []), dtype=np.int32)
+            end_idx = np.asarray(ch_result.get("end_idx", []), dtype=np.int32)
+            if start_idx.size != peak_idx.size or end_idx.size != peak_idx.size:
+                self._boundary_scatters[ch_idx].setData([], [])
+                continue
+            vis_start = start_idx[left:right]
+            vis_end = end_idx[left:right]
+            if vis_idx.size == 0:
+                self._boundary_scatters[ch_idx].setData([], [])
+                continue
+            keep_mask = np.isin(vis_idx, sampled_idx)
+            sel_start = vis_start[keep_mask]
+            sel_end = vis_end[keep_mask]
+            sel_amp = vis_amp[keep_mask]
+            bound_x = np.concatenate((sel_start, sel_end)).astype(np.float32)
+            bound_y = np.concatenate((sel_amp, sel_amp)).astype(np.float32)
+            self._boundary_scatters[ch_idx].setData(x=bound_x, y=bound_y)
 
     def get_view_range(self):
         x_range = self.plot_widget.viewRange()[0]

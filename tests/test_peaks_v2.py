@@ -5,6 +5,7 @@ import pytest
 
 from tfads.analysis import DetectorPreset, resolve_detector_config
 from tfads.peaks.engine_v2 import detect_peaks_channel_v2, detect_peaks_v2
+from tfads.viz.timeline import _sample_visible_peaks
 
 
 def test_detect_peaks_channel_v2_returns_feature_columns() -> None:
@@ -78,3 +79,16 @@ def test_detect_peaks_v2_reports_timing_and_qc_summary() -> None:
     assert "rejections" in result["summary"]
     assert "total" in result["summary"]["rejections"]
     assert isinstance(result["summary"]["rejections"]["total"], int)
+
+
+def test_sample_visible_peaks_limits_count_and_prefers_prominence() -> None:
+    """Limit marker count while keeping strongest-prominence candidates."""
+    idx = np.arange(10_000, dtype=np.int32)
+    amp = np.ones(10_000, dtype=np.float32)
+    prom = np.linspace(0.0, 1.0, 10_000, dtype=np.float32)
+
+    out_idx, out_amp = _sample_visible_peaks(idx, amp, prom, max_markers=500)
+
+    assert out_idx.size <= 500
+    assert out_amp.size == out_idx.size
+    assert out_idx.max() > 9_000
