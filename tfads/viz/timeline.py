@@ -102,25 +102,32 @@ def _sample_visible_peaks(
     amp: np.ndarray,
     prominence: np.ndarray | None = None,
     max_markers: int = 5000,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Limit visible markers, preferring highest-prominence candidates."""
     idx_arr = np.asarray(idx, dtype=np.int32)
     amp_arr = np.asarray(amp, dtype=np.float32)
     limit = int(max_markers)
 
     if limit < 1 or idx_arr.size == 0:
-        return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
+        return (
+            np.empty(0, dtype=np.int32),
+            np.empty(0, dtype=np.float32),
+            np.empty(0, dtype=np.int32),
+        )
     if idx_arr.size <= limit:
-        return idx_arr, amp_arr
+        keep_pos = np.arange(idx_arr.size, dtype=np.int32)
+        return idx_arr, amp_arr, keep_pos
 
     prom = None if prominence is None else np.asarray(prominence, dtype=np.float32)
     if prom is None or prom.size != idx_arr.size:
         step = int(np.ceil(idx_arr.size / limit))
-        return idx_arr[::step], amp_arr[::step]
+        keep_pos = np.arange(0, idx_arr.size, step, dtype=np.int32)
+        return idx_arr[keep_pos], amp_arr[keep_pos], keep_pos
 
     keep = np.argpartition(prom, -limit)[-limit:]
     keep.sort()
-    return idx_arr[keep], amp_arr[keep]
+    keep_pos = keep.astype(np.int32, copy=False)
+    return idx_arr[keep_pos], amp_arr[keep_pos], keep_pos
 
 
 class TimelineView(QWidget):
@@ -143,6 +150,7 @@ class TimelineView(QWidget):
         self._show_boundaries_overlay = False
         self._baseline_curves: dict[int, pg.PlotDataItem] = {}
         self._boundary_scatters: dict[int, pg.ScatterPlotItem] = {}
+        self._channels_data: np.ndarray | None = None
         self._fs = 10_000_000.0
         self._n_samples = 0
         self._time_scale = 1.0
@@ -249,9 +257,11 @@ class TimelineView(QWidget):
         self._boundary_scatters = {}
         self._time_gate_regions = []
         self._time_gate_ranges = []
+        self._channels_data = None
 
         self._fs = float(fs)
         self._n_samples = int(channels.shape[1]) if channels.ndim == 2 else 0
+        self._channels_data = np.asarray(channels, dtype=np.float32)
         self._channel_display = _normalize_channel_display(
             self._channel_display, int(channels.shape[0])
         )
@@ -532,7 +542,7 @@ class TimelineView(QWidget):
             vis_idx = peak_idx[left:right]
             vis_amp = amplitude[left:right]
             vis_prom = prominence[left:right] if prominence.size == peak_idx.size else None
-            sampled_idx, sampled_amp = _sample_visible_peaks(
+            sampled_idx, sampled_amp, sampled_pos = _sample_visible_peaks(
                 vis_idx,
                 vis_amp,
                 vis_prom,
@@ -555,12 +565,25 @@ class TimelineView(QWidget):
             if vis_idx.size == 0:
                 self._boundary_scatters[ch_idx].setData([], [])
                 continue
-            keep_mask = np.isin(vis_idx, sampled_idx)
-            sel_start = vis_start[keep_mask]
-            sel_end = vis_end[keep_mask]
-            sel_amp = vis_amp[keep_mask]
+            if sampled_pos.size == 0:
+                self._boundary_scatters[ch_idx].setData([], [])
+                continue
+            if (
+                self._channels_data is None
+                or ch_idx >= self._channels_data.shape[0]
+                or self._channels_data[ch_idx].size == 0
+            ):
+                self._boundary_scatters[ch_idx].setData([], [])
+                continue
+            sel_start = vis_start[sampled_pos]
+            sel_end = vis_end[sampled_pos]
+            signal = self._channels_data[ch_idx]
+            sel_start_clipped = np.clip(sel_start, 0, signal.size - 1)
+            sel_end_clipped = np.clip(sel_end, 0, signal.size - 1)
+            start_amp = signal[sel_start_clipped]
+            end_amp = signal[sel_end_clipped]
             bound_x = np.concatenate((sel_start, sel_end)).astype(np.float32)
-            bound_y = np.concatenate((sel_amp, sel_amp)).astype(np.float32)
+            bound_y = np.concatenate((start_amp, end_amp)).astype(np.float32)
             self._boundary_scatters[ch_idx].setData(x=bound_x, y=bound_y)
 
     def get_view_range(self):

@@ -87,8 +87,49 @@ def test_sample_visible_peaks_limits_count_and_prefers_prominence() -> None:
     amp = np.ones(10_000, dtype=np.float32)
     prom = np.linspace(0.0, 1.0, 10_000, dtype=np.float32)
 
-    out_idx, out_amp = _sample_visible_peaks(idx, amp, prom, max_markers=500)
+    out_idx, out_amp, out_pos = _sample_visible_peaks(idx, amp, prom, max_markers=500)
 
     assert out_idx.size <= 500
     assert out_amp.size == out_idx.size
+    assert out_pos.size == out_idx.size
+    assert np.array_equal(out_idx, idx[out_pos])
+    assert np.array_equal(out_amp, amp[out_pos])
     assert out_idx.max() > 9_000
+
+
+def test_sample_visible_peaks_returns_positions_for_boundary_indexing() -> None:
+    """Return positional indices so aligned arrays can be indexed without scans."""
+    idx = np.array([10, 20, 30, 40, 50], dtype=np.int32)
+    amp = np.array([1.0, 2.0, 3.0, 4.0, 5.0], dtype=np.float32)
+    prom = np.array([0.2, 0.9, 0.1, 0.8, 0.7], dtype=np.float32)
+    start_idx = np.array([9, 19, 29, 39, 49], dtype=np.int32)
+    end_idx = np.array([11, 21, 31, 41, 51], dtype=np.int32)
+    signal = np.arange(60, dtype=np.float32)
+
+    out_idx, out_amp, out_pos = _sample_visible_peaks(idx, amp, prom, max_markers=3)
+
+    assert np.array_equal(out_idx, np.array([20, 40, 50], dtype=np.int32))
+    assert np.array_equal(out_pos, np.array([1, 3, 4], dtype=np.int32))
+    assert np.array_equal(out_amp, amp[out_pos])
+    sel_start = start_idx[out_pos]
+    sel_end = end_idx[out_pos]
+    assert np.array_equal(signal[sel_start], np.array([19.0, 39.0, 49.0], dtype=np.float32))
+    assert np.array_equal(signal[sel_end], np.array([21.0, 41.0, 51.0], dtype=np.float32))
+
+
+def test_sample_visible_peaks_fallback_stride_remains_consistent() -> None:
+    """Fallback path keeps deterministic ordering when prominence is unavailable."""
+    idx = np.arange(1000, dtype=np.int32)
+    amp = np.arange(1000, dtype=np.float32)
+    wrong_sized_prom = np.ones(3, dtype=np.float32)
+
+    out_idx, out_amp, out_pos = _sample_visible_peaks(
+        idx,
+        amp,
+        wrong_sized_prom,
+        max_markers=128,
+    )
+
+    assert out_idx.size <= 128
+    assert np.array_equal(out_idx, idx[out_pos])
+    assert np.array_equal(out_amp, amp[out_pos])
