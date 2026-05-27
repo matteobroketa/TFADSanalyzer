@@ -1,0 +1,74 @@
+"""Peak engine v2 based on SciPy single-channel feature extraction."""
+
+from __future__ import annotations
+
+import numpy as np
+from scipy.signal import find_peaks, peak_widths
+
+from tfads.analysis import DetectorConfig
+
+
+def _empty_peak_result_v2() -> dict[str, np.ndarray]:
+    """Return an empty peak result payload with stable dtypes."""
+    return {
+        "peak_idx": np.empty(0, dtype=np.int32),
+        "height_V": np.empty(0, dtype=np.float32),
+        "width_ms": np.empty(0, dtype=np.float32),
+        "area_Vms": np.empty(0, dtype=np.float32),
+        "prominence_V": np.empty(0, dtype=np.float32),
+        "left_base_idx": np.empty(0, dtype=np.int32),
+        "right_base_idx": np.empty(0, dtype=np.int32),
+        "start_idx": np.empty(0, dtype=np.int32),
+        "end_idx": np.empty(0, dtype=np.int32),
+    }
+
+
+def detect_peaks_channel_v2(
+    signal: np.ndarray,
+    fs: float,
+    config: DetectorConfig,
+) -> dict[str, np.ndarray]:
+    """Detect peaks and extract v2 features for a single channel."""
+    config.validate()
+    signal_f32 = np.asarray(signal, dtype=np.float32)
+    if signal_f32.size == 0:
+        return _empty_peak_result_v2()
+
+    peak_idx, properties = find_peaks(
+        signal_f32,
+        prominence=float(config.prominence_min),
+        distance=int(config.min_peak_distance_samples),
+    )
+    if peak_idx.size == 0:
+        return _empty_peak_result_v2()
+
+    widths, _, left_ips, right_ips = peak_widths(
+        signal_f32, peak_idx, rel_height=float(config.rel_height)
+    )
+    sample_to_ms = np.float32(1000.0 / float(fs))
+    width_ms = (widths.astype(np.float32) * sample_to_ms).astype(np.float32)
+
+    start_idx = np.floor(left_ips).astype(np.int32)
+    end_idx = np.ceil(right_ips).astype(np.int32)
+    start_idx = np.clip(start_idx, 0, signal_f32.size - 1)
+    end_idx = np.clip(end_idx, 0, signal_f32.size - 1)
+    end_idx = np.maximum(end_idx, start_idx)
+
+    area_vms = np.empty(peak_idx.size, dtype=np.float32)
+    for i in range(peak_idx.size):
+        start = int(start_idx[i])
+        end = int(end_idx[i])
+        seg = signal_f32[start : end + 1]
+        area_vms[i] = np.float32(np.trapz(seg, dx=float(sample_to_ms)))
+
+    return {
+        "peak_idx": peak_idx.astype(np.int32),
+        "height_V": signal_f32[peak_idx].astype(np.float32),
+        "width_ms": width_ms,
+        "area_Vms": area_vms,
+        "prominence_V": properties["prominences"].astype(np.float32),
+        "left_base_idx": properties["left_bases"].astype(np.int32),
+        "right_base_idx": properties["right_bases"].astype(np.int32),
+        "start_idx": start_idx,
+        "end_idx": end_idx,
+    }
