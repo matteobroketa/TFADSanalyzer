@@ -541,7 +541,9 @@ class TimelineView(QWidget):
             right = int(np.searchsorted(peak_idx, i1, side="right"))
             vis_idx = peak_idx[left:right]
             vis_amp = amplitude[left:right]
-            vis_prom = prominence[left:right] if prominence.size == peak_idx.size else None
+            vis_prom = (
+                prominence[left:right] if prominence.size == peak_idx.size else None
+            )
             sampled_idx, sampled_amp, sampled_pos = _sample_visible_peaks(
                 vis_idx,
                 vis_amp,

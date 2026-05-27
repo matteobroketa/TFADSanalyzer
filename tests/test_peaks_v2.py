@@ -113,8 +113,12 @@ def test_sample_visible_peaks_returns_positions_for_boundary_indexing() -> None:
     assert np.array_equal(out_amp, amp[out_pos])
     sel_start = start_idx[out_pos]
     sel_end = end_idx[out_pos]
-    assert np.array_equal(signal[sel_start], np.array([19.0, 39.0, 49.0], dtype=np.float32))
-    assert np.array_equal(signal[sel_end], np.array([21.0, 41.0, 51.0], dtype=np.float32))
+    assert np.array_equal(
+        signal[sel_start], np.array([19.0, 39.0, 49.0], dtype=np.float32)
+    )
+    assert np.array_equal(
+        signal[sel_end], np.array([21.0, 41.0, 51.0], dtype=np.float32)
+    )
 
 
 def test_sample_visible_peaks_fallback_stride_remains_consistent() -> None:

@@ -166,15 +166,28 @@ class TestSessionManager:
         """Test malformed detector config is replaced with safe defaults."""
         malformed_session = {
             "version": "1.2.0",
-            "data": {"filepath": None, "fs": 10_000_000, "gains": {0: 1.0, 1: 1.0, 2: 1.0}},
+            "data": {
+                "filepath": None,
+                "fs": 10_000_000,
+                "gains": {0: 1.0, 1: 1.0, 2: 1.0},
+            },
             "thresholds": {"thresh_up": 0.1, "thresh_low": 0.09},
             "gating": {
-                "primary": {"amp_min": 0.0, "amp_max": 50.0, "width_min": 0.0, "width_max": 50.0},
+                "primary": {
+                    "amp_min": 0.0,
+                    "amp_max": 50.0,
+                    "width_min": 0.0,
+                    "width_max": 50.0,
+                },
                 "secondary": {"enabled": False, "area_min": 0.0, "area_max": 50.0},
             },
             "min_spacing_ms": 0.1,
             "detector": None,
-            "ui_state": {"timeline_zoom": 1.0, "timeline_pan_x": 0.0, "selected_pmt": 0},
+            "ui_state": {
+                "timeline_zoom": 1.0,
+                "timeline_pan_x": 0.0,
+                "selected_pmt": 0,
+            },
         }
         json_path = tmp_path / "malformed_detector_session.json"
         with open(json_path, "w") as f:
@@ -190,14 +203,27 @@ class TestSessionManager:
         """Test schema migration does not rewrite newer major session version."""
         newer_session = {
             "version": "3.1.0",
-            "data": {"filepath": None, "fs": 10_000_000, "gains": {0: 1.0, 1: 1.0, 2: 1.0}},
+            "data": {
+                "filepath": None,
+                "fs": 10_000_000,
+                "gains": {0: 1.0, 1: 1.0, 2: 1.0},
+            },
             "thresholds": {"thresh_up": 0.1, "thresh_low": 0.09},
             "gating": {
-                "primary": {"amp_min": 0.0, "amp_max": 50.0, "width_min": 0.0, "width_max": 50.0},
+                "primary": {
+                    "amp_min": 0.0,
+                    "amp_max": 50.0,
+                    "width_min": 0.0,
+                    "width_max": 50.0,
+                },
                 "secondary": {"enabled": False, "area_min": 0.0, "area_max": 50.0},
             },
             "min_spacing_ms": 0.1,
-            "ui_state": {"timeline_zoom": 1.0, "timeline_pan_x": 0.0, "selected_pmt": 0},
+            "ui_state": {
+                "timeline_zoom": 1.0,
+                "timeline_pan_x": 0.0,
+                "selected_pmt": 0,
+            },
         }
         json_path = tmp_path / "newer_session.json"
         with open(json_path, "w") as f:
