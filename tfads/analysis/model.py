@@ -16,20 +16,29 @@ class DetectorPreset(str, Enum):
 class DetectorConfig:
     """Detector configuration values with basic validation."""
 
+    name: str = "balanced"
+    prominence_min: float = 0.1
+    min_peak_distance_samples: int = 5
+    rel_height: float = 0.5
+
+    def validate(self) -> None:
+        """Validate field bounds for detector configuration."""
+        if self.prominence_min <= 0:
+            raise ValueError("prominence_min must be > 0")
+        if self.min_peak_distance_samples < 1:
+            raise ValueError("min_peak_distance_samples must be >= 1")
+        if not (0 < self.rel_height < 1):
+            raise ValueError("rel_height must be strictly between 0 and 1")
+
+
+@dataclass(slots=True)
+class DetectorConfigOverride:
+    """Sparse override values applied on top of a concrete preset config."""
+
     name: str | None = None
     prominence_min: float | None = None
     min_peak_distance_samples: int | None = None
     rel_height: float | None = None
-
-    def validate(self) -> None:
-        """Validate field bounds for detector configuration."""
-        if self.rel_height is not None and not (0 < self.rel_height < 1):
-            raise ValueError("rel_height must be strictly between 0 and 1")
-        if (
-            self.min_peak_distance_samples is not None
-            and self.min_peak_distance_samples < 1
-        ):
-            raise ValueError("min_peak_distance_samples must be >= 1")
 
 
 _PRESET_CONFIGS: dict[DetectorPreset, DetectorConfig] = {
@@ -55,7 +64,8 @@ _PRESET_CONFIGS: dict[DetectorPreset, DetectorConfig] = {
 
 
 def resolve_detector_config(
-    preset: DetectorPreset, overrides: DetectorConfig | None = None
+    preset: DetectorPreset,
+    overrides: DetectorConfigOverride | DetectorConfig | None = None,
 ) -> DetectorConfig:
     """Resolve a concrete detector configuration from preset + overrides."""
     base = _PRESET_CONFIGS[preset]
@@ -67,8 +77,17 @@ def resolve_detector_config(
         return resolved
 
     updates = {}
-    for config_field in fields(DetectorConfig):
-        value = getattr(overrides, config_field.name)
+    override_values = overrides
+    if isinstance(overrides, DetectorConfig):
+        override_values = DetectorConfigOverride(
+            name=overrides.name,
+            prominence_min=overrides.prominence_min,
+            min_peak_distance_samples=overrides.min_peak_distance_samples,
+            rel_height=overrides.rel_height,
+        )
+
+    for config_field in fields(DetectorConfigOverride):
+        value = getattr(override_values, config_field.name)
         if value is not None:
             updates[config_field.name] = value
     resolved = replace(base, **updates)
