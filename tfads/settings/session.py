@@ -13,7 +13,7 @@ import yaml
 
 # Default session structure
 DEFAULT_SESSION = {
-    "version": "1.0.0",
+    "version": "2.0.0",
     "data": {
         "filepath": None,
         "fs": 10_000_000,
@@ -42,6 +42,10 @@ DEFAULT_SESSION = {
         "ranges": [],
     },
     "time_scale": 1.0,
+    "detector": {
+        "preset": "balanced",
+        "advanced": {},
+    },
     "channel_display": {
         "0": {"visible": True, "order": 1, "color": "#1f77b4", "opacity": 1.0},
         "1": {"visible": True, "order": 2, "color": "#2ca02c", "opacity": 1.0},
@@ -69,10 +73,19 @@ class SessionManager:
 
     def _ensure_schema(self):
         """Fill in fields added in newer session versions."""
+        if "version" not in self.session or self.session["version"] != "2.0.0":
+            self.session["version"] = "2.0.0"
         if "time_gating" not in self.session:
             self.session["time_gating"] = {"enabled": False, "ranges": []}
         if "time_scale" not in self.session:
             self.session["time_scale"] = 1.0
+        if "detector" not in self.session:
+            self.session["detector"] = {"preset": "balanced", "advanced": {}}
+        else:
+            if "preset" not in self.session["detector"]:
+                self.session["detector"]["preset"] = "balanced"
+            if "advanced" not in self.session["detector"]:
+                self.session["detector"]["advanced"] = {}
         if "channel_display" not in self.session:
             self.session["channel_display"] = {
                 "0": {"visible": True, "order": 1, "color": "#1f77b4", "opacity": 1.0},

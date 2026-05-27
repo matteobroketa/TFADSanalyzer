@@ -13,7 +13,7 @@ class TestSessionManager:
         mgr = SessionManager()
         session = mgr.get_session()
 
-        assert session["version"] == "1.0.0"
+        assert session["version"] == "2.0.0"
         assert session["data"]["fs"] == 10_000_000
         assert session["thresholds"]["thresh_up"] == 0.1
         assert session["thresholds"]["thresh_low"] == 0.09
@@ -156,6 +156,24 @@ class TestSessionManager:
         assert loaded["time_gating"]["ranges"] == []
         assert loaded["time_scale"] == 1.0
         assert loaded["channel_display"]["2"]["visible"] is True
+
+    def test_session_defaults_include_detector_preset(self):
+        """Test v2 defaults include detector config block."""
+        mgr = SessionManager()
+        session = mgr.get_session()
+        assert "detector" in session
+        assert session["detector"]["preset"] == "balanced"
+
+    def test_session_roundtrip_preserves_detector_preset(self, tmp_path):
+        """Test save/load preserves detector preset values."""
+        mgr = SessionManager()
+        mgr.session["detector"]["preset"] = "conservative"
+        out_path = tmp_path / "session_v2.json"
+        mgr.save(out_path)
+
+        mgr2 = SessionManager()
+        mgr2.load(out_path)
+        assert mgr2.session["detector"]["preset"] == "conservative"
 
     def test_save_load_yaml(self, tmp_path):
         """Test saving and loading YAML session."""
