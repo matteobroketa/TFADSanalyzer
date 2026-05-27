@@ -99,6 +99,17 @@ class TestAPI:
         with pytest.raises(ValueError, match="fs must be a positive finite float"):
             detect_peaks(data, bad_fs, thresh_up=0.1, min_spacing_ms=0.1)
 
+    @pytest.mark.parametrize("bad_spacing", [np.nan, np.inf, -0.1])
+    def test_detect_peaks_rejects_invalid_min_spacing_ms(self, bad_spacing):
+        """Test API rejects invalid minimum spacing values with clear error."""
+        data = np.zeros((3, 5000), dtype=np.float32)
+        data[0, 2500] = 0.5
+
+        with pytest.raises(
+            ValueError, match="min_spacing_ms must be a positive finite float"
+        ):
+            detect_peaks(data, 10_000_000, thresh_up=0.1, min_spacing_ms=bad_spacing)
+
     def test_apply_gates_api(self):
         """Test gating via API."""
         peak_results = [
