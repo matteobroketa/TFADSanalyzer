@@ -152,10 +152,61 @@ class TestSessionManager:
         mgr = SessionManager()
         mgr.load_json(json_path)
         loaded = mgr.get_session()
+        assert loaded["version"] == "2.0.0"
         assert loaded["time_gating"]["enabled"] is False
         assert loaded["time_gating"]["ranges"] == []
         assert loaded["time_scale"] == 1.0
+        assert loaded["detector"]["preset"] == "balanced"
+        assert loaded["detector"]["advanced"] == {}
         assert loaded["channel_display"]["2"]["visible"] is True
+
+    def test_load_json_malformed_detector_migrates_to_defaults(self, tmp_path):
+        """Test malformed detector config is replaced with safe defaults."""
+        malformed_session = {
+            "version": "1.2.0",
+            "data": {"filepath": None, "fs": 10_000_000, "gains": {0: 1.0, 1: 1.0, 2: 1.0}},
+            "thresholds": {"thresh_up": 0.1, "thresh_low": 0.09},
+            "gating": {
+                "primary": {"amp_min": 0.0, "amp_max": 50.0, "width_min": 0.0, "width_max": 50.0},
+                "secondary": {"enabled": False, "area_min": 0.0, "area_max": 50.0},
+            },
+            "min_spacing_ms": 0.1,
+            "detector": None,
+            "ui_state": {"timeline_zoom": 1.0, "timeline_pan_x": 0.0, "selected_pmt": 0},
+        }
+        json_path = tmp_path / "malformed_detector_session.json"
+        with open(json_path, "w") as f:
+            json.dump(malformed_session, f)
+
+        mgr = SessionManager()
+        mgr.load_json(json_path)
+        loaded = mgr.get_session()
+        assert loaded["version"] == "2.0.0"
+        assert loaded["detector"] == {"preset": "balanced", "advanced": {}}
+
+    def test_load_json_preserves_newer_major_version(self, tmp_path):
+        """Test schema migration does not rewrite newer major session version."""
+        newer_session = {
+            "version": "3.1.0",
+            "data": {"filepath": None, "fs": 10_000_000, "gains": {0: 1.0, 1: 1.0, 2: 1.0}},
+            "thresholds": {"thresh_up": 0.1, "thresh_low": 0.09},
+            "gating": {
+                "primary": {"amp_min": 0.0, "amp_max": 50.0, "width_min": 0.0, "width_max": 50.0},
+                "secondary": {"enabled": False, "area_min": 0.0, "area_max": 50.0},
+            },
+            "min_spacing_ms": 0.1,
+            "ui_state": {"timeline_zoom": 1.0, "timeline_pan_x": 0.0, "selected_pmt": 0},
+        }
+        json_path = tmp_path / "newer_session.json"
+        with open(json_path, "w") as f:
+            json.dump(newer_session, f)
+
+        mgr = SessionManager()
+        mgr.load_json(json_path)
+        loaded = mgr.get_session()
+        assert loaded["version"] == "3.1.0"
+        assert loaded["detector"]["preset"] == "balanced"
+        assert loaded["detector"]["advanced"] == {}
 
     def test_session_defaults_include_detector_preset(self):
         """Test v2 defaults include detector config block."""
