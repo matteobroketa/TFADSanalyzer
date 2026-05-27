@@ -107,6 +107,9 @@ def detect_peaks(
             - "start_idx": np.ndarray of start sample indices
             - "end_idx": np.ndarray of end sample indices
     """
+    if not np.isfinite(fs) or fs <= 0.0:
+        raise ValueError("fs must be a positive finite float")
+
     if thresh_low is not None:
         warnings.warn(
             "detect_peaks(..., thresh_low=...) is deprecated and ignored in v2; "

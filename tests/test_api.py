@@ -90,6 +90,15 @@ class TestAPI:
 
         assert len(results) == 3
 
+    @pytest.mark.parametrize("bad_fs", [np.nan, np.inf])
+    def test_detect_peaks_rejects_non_finite_fs(self, bad_fs):
+        """Test API rejects non-finite sampling rates with clear error."""
+        data = np.zeros((3, 5000), dtype=np.float32)
+        data[0, 2500] = 0.5
+
+        with pytest.raises(ValueError, match="fs must be a positive finite float"):
+            detect_peaks(data, bad_fs, thresh_up=0.1, min_spacing_ms=0.1)
+
     def test_apply_gates_api(self):
         """Test gating via API."""
         peak_results = [
