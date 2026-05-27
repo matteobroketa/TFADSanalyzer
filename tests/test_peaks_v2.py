@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from tfads.analysis import DetectorPreset, resolve_detector_config
-from tfads.peaks.engine_v2 import detect_peaks_channel_v2
+from tfads.peaks.engine_v2 import detect_peaks_channel_v2, detect_peaks_v2
 
 
 def test_detect_peaks_channel_v2_returns_feature_columns() -> None:
@@ -47,3 +47,26 @@ def test_detect_peaks_channel_v2_rejects_non_positive_or_non_finite_fs() -> None
     for fs in (0.0, -1.0, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="fs"):
             detect_peaks_channel_v2(signal=signal, fs=fs, config=config)
+
+
+def test_detect_peaks_v2_reports_timing_and_qc_summary() -> None:
+    """Report multi-channel timings and QC summary payload fields."""
+    fs = 10_000_000.0
+    n_samples = 20_000
+    x = np.arange(n_samples, dtype=np.float32)
+    sigma = 20.0
+    channels = []
+    for center in (4_000, 10_000, 16_000):
+        signal = np.float32(0.5) * np.exp(
+            -((x - np.float32(center)) ** 2) / np.float32(2 * sigma * sigma)
+        )
+        channels.append(signal)
+    data = np.stack(channels, axis=0).astype(np.float32)
+
+    config = resolve_detector_config(DetectorPreset.BALANCED)
+    result = detect_peaks_v2(data=data, fs=fs, config=config)
+
+    assert "timings" in result
+    assert "channels" in result["timings"]
+    assert len(result["channels"]) == 3
+    assert "rejections" in result["summary"]

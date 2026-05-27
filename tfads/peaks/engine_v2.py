@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from time import perf_counter
+
 import numpy as np
 from scipy.signal import find_peaks, peak_widths
 
@@ -75,4 +77,49 @@ def detect_peaks_channel_v2(
         "right_base_idx": properties["right_bases"].astype(np.int32),
         "start_idx": start_idx,
         "end_idx": end_idx,
+    }
+
+
+def detect_peaks_v2(
+    data: np.ndarray,
+    fs: float,
+    config: DetectorConfig,
+) -> dict[str, object]:
+    """Run v2 peak detection per channel and return timing/QC summary payloads."""
+    data_f32 = np.asarray(data, dtype=np.float32)
+    if data_f32.ndim != 2:
+        raise ValueError("data must be a 2D array shaped (channels, samples)")
+
+    channels: list[dict[str, np.ndarray]] = []
+    channel_timings: list[dict[str, float | int]] = []
+
+    t_start = perf_counter()
+    for channel_index, channel_signal in enumerate(data_f32):
+        t_channel_start = perf_counter()
+        channel_result = detect_peaks_channel_v2(
+            signal=channel_signal,
+            fs=fs,
+            config=config,
+        )
+        channel_total = perf_counter() - t_channel_start
+        channels.append(channel_result)
+        channel_timings.append(
+            {
+                "channel_index": int(channel_index),
+                "total_s": float(channel_total),
+            }
+        )
+    total_s = perf_counter() - t_start
+
+    return {
+        "channels": channels,
+        "timings": {
+            "total_s": float(total_s),
+            "channels": channel_timings,
+        },
+        "summary": {
+            "rejections": {
+                "total": 0,
+            }
+        },
     }
