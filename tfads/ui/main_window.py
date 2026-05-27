@@ -36,7 +36,12 @@ from PySide6.QtWidgets import (
 )
 
 from tfads.io.loader import load_trace
-from tfads.analysis.model import DetectorConfigOverride, DetectorPreset, resolve_detector_config
+from tfads import __version__
+from tfads.analysis.model import (
+    DetectorConfigOverride,
+    DetectorPreset,
+    resolve_detector_config,
+)
 from tfads.peaks.engine_v2 import detect_peaks_channel_v2, detect_peaks_v2
 from tfads.gating.engine import apply_gating, validate_gates
 from tfads.settings.session import SessionManager
@@ -59,6 +64,7 @@ class AnalysisWorker(QThread):
         thresh_up: float,
         thresh_low: float,
         min_spacing_ms: float,
+        detector_preset: str = "balanced",
     ):
         super().__init__()
         self.data = data
@@ -66,17 +72,21 @@ class AnalysisWorker(QThread):
         self.thresh_up = thresh_up
         self.thresh_low = thresh_low
         self.min_spacing_ms = min_spacing_ms
+        self.detector_preset = detector_preset
 
     def run(self):
         try:
-            n_channels = self.data.shape[0]
             thresh_up = np.float32(self.thresh_up)
             min_spacing = np.float32(self.min_spacing_ms)
             min_peak_distance_samples = max(
                 1, int(round(float(min_spacing) * float(self.fs) / 1000.0))
             )
+            try:
+                preset = DetectorPreset(str(self.detector_preset))
+            except ValueError:
+                preset = DetectorPreset.BALANCED
             config = resolve_detector_config(
-                DetectorPreset.BALANCED,
+                preset,
                 overrides=DetectorConfigOverride(
                     name="ui-balanced",
                     prominence_min=float(thresh_up),
@@ -137,6 +147,7 @@ class MainWindow(QMainWindow):
         self._time_gating_enabled = False
         self._time_gates: list[tuple[float, float]] = []
         self._time_scale = 1.0
+        self._detector_preset = "balanced"
         self._channel_display = {
             idx: {
                 "visible": True,
@@ -157,7 +168,7 @@ class MainWindow(QMainWindow):
 
     def _setup_ui(self):
         """Initialize main window properties."""
-        self.setWindowTitle("TFADS-Analysis Desktop v1.0.0")
+        self.setWindowTitle(f"TFADS-Analysis Desktop v{__version__}")
         self.resize(1400, 900)
 
         # Central widget
@@ -722,10 +733,16 @@ class MainWindow(QMainWindow):
         thresh_low = float(self.thresh_low_spin.value())
         min_spacing = float(self.min_spacing_spin.value())
         self._session.set_min_spacing(min_spacing)
+        self._session.set_detector(self._detector_preset, {})
 
         # Run in background thread
         self._analysis_thread = AnalysisWorker(
-            self._data, self._fs, thresh_up, thresh_low, min_spacing
+            self._data,
+            self._fs,
+            thresh_up,
+            thresh_low,
+            min_spacing,
+            detector_preset=self._detector_preset,
         )
         self._analysis_thread.progress.connect(self._on_analysis_progress)
         self._analysis_thread.stage.connect(self._on_analysis_stage)
@@ -1195,6 +1212,11 @@ class MainWindow(QMainWindow):
 
         # Min spacing
         self.min_spacing_spin.setValue(sess["min_spacing_ms"])
+        detector_cfg = sess.get("detector", {})
+        preset = str(detector_cfg.get("preset", "balanced"))
+        if preset not in {p.value for p in DetectorPreset}:
+            preset = DetectorPreset.BALANCED.value
+        self._detector_preset = preset
 
         # Secondary gating
         self._secondary_enabled = sess["gating"]["secondary"]["enabled"]
@@ -1381,7 +1403,7 @@ class MainWindow(QMainWindow):
         QMessageBox.about(
             self,
             "About TFADS-Analysis",
-            "<h3>TFADS-Analysis Desktop v1.0.0</h3>"
+            f"<h3>TFADS-Analysis Desktop v{__version__}</h3>"
             "<p>A pure-Python recreation of the LabVIEW TFADS signal-processing pipeline.</p>"
             "<p>Features: peak detection, amplitude/width/area calculation, "
             "interactive timeline, primary & secondary gating, session persistence.</p>"

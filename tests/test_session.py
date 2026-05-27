@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from tfads.settings.session import SessionManager
 
 
@@ -207,6 +209,26 @@ class TestSessionManager:
         assert loaded["version"] == "3.1.0"
         assert loaded["detector"]["preset"] == "balanced"
         assert loaded["detector"]["advanced"] == {}
+
+    def test_load_json_rejects_non_object_root(self, tmp_path):
+        """Session JSON root must be an object/dict."""
+        json_path = tmp_path / "bad_root.json"
+        with open(json_path, "w") as f:
+            json.dump([], f)
+
+        mgr = SessionManager()
+        with pytest.raises(ValueError, match="Session root must be an object"):
+            mgr.load_json(json_path)
+
+    def test_load_yaml_rejects_non_object_root(self, tmp_path):
+        """Session YAML root must be an object/dict."""
+        yaml_path = tmp_path / "bad_root.yml"
+        with open(yaml_path, "w") as f:
+            f.write("- item\n")
+
+        mgr = SessionManager()
+        with pytest.raises(ValueError, match="Session root must be an object"):
+            mgr.load_yaml(yaml_path)
 
     def test_session_defaults_include_detector_preset(self):
         """Test v2 defaults include detector config block."""

@@ -82,6 +82,8 @@ class SessionManager:
 
     def _ensure_schema(self):
         """Fill in fields added in newer session versions."""
+        if not isinstance(self.session, dict):
+            raise ValueError("Session root must be an object")
         if _is_legacy_or_missing_version(self.session.get("version")):
             self.session["version"] = "2.0.0"
         if "time_gating" not in self.session:
@@ -160,6 +162,15 @@ class SessionManager:
             }
         self.session["channel_display"] = serialized
 
+    def set_detector(self, preset: str, advanced: Optional[dict] = None):
+        """Set detector preset/advanced overrides for v2 analysis."""
+        detector = self.session.get("detector")
+        if not isinstance(detector, dict):
+            detector = {"preset": "balanced", "advanced": {}}
+        detector["preset"] = str(preset)
+        detector["advanced"] = dict(advanced or {})
+        self.session["detector"] = detector
+
     def set_ui_state(self, zoom: float, pan_x: float, selected_pmt: int):
         """Save UI state."""
         self.session["ui_state"]["timeline_zoom"] = zoom
@@ -177,6 +188,8 @@ class SessionManager:
         filepath = Path(filepath)
         with open(filepath, "r") as f:
             self.session = json.load(f)
+        if not isinstance(self.session, dict):
+            raise ValueError("Session root must be an object")
         self._ensure_schema()
         return self.session
 
@@ -191,6 +204,8 @@ class SessionManager:
         filepath = Path(filepath)
         with open(filepath, "r") as f:
             self.session = yaml.safe_load(f)
+        if not isinstance(self.session, dict):
+            raise ValueError("Session root must be an object")
         self._ensure_schema()
         return self.session
 

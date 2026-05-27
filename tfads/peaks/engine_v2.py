@@ -24,6 +24,8 @@ def _empty_peak_result_v2() -> dict[str, np.ndarray]:
         "right_base_idx": np.empty(0, dtype=np.int32),
         "start_idx": np.empty(0, dtype=np.int32),
         "end_idx": np.empty(0, dtype=np.int32),
+        "candidate_count": 0,
+        "rejected_count": 0,
     }
 
 
@@ -77,6 +79,8 @@ def detect_peaks_channel_v2(
         "right_base_idx": properties["right_bases"].astype(np.int32),
         "start_idx": start_idx,
         "end_idx": end_idx,
+        "candidate_count": int(peak_idx.size),
+        "rejected_count": 0,
     }
 
 

@@ -140,3 +140,11 @@ def test_analysis_inspector_selected_counts_refresh_after_gating_update(qapp):
     assert "Selected 0" in window.overview_labels[0].text()
 
     window.close()
+
+
+def test_apply_session_updates_detector_preset_runtime_state(qapp):
+    window = MainWindow()
+    window._session.session["detector"]["preset"] = "conservative"
+    window._apply_session()
+    assert window._detector_preset == "conservative"
+    window.close()
