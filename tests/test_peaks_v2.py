@@ -1,6 +1,7 @@
 """Tests for the v2 single-channel peak engine."""
 
 import numpy as np
+import pytest
 
 from tfads.analysis import DetectorPreset, resolve_detector_config
 from tfads.peaks.engine_v2 import detect_peaks_channel_v2
@@ -23,8 +24,26 @@ def test_detect_peaks_channel_v2_returns_feature_columns() -> None:
     config = resolve_detector_config(DetectorPreset.BALANCED)
     result = detect_peaks_channel_v2(signal=signal, fs=fs, config=config)
 
-    assert result["peak_idx"].size >= 2
+    expected_peaks = 2
+    assert result["peak_idx"].size == expected_peaks
     assert result["peak_idx"].size == result["height_V"].size
     assert result["peak_idx"].size == result["area_Vms"].size
     assert result["peak_idx"].size == result["prominence_V"].size
+    assert np.all(result["width_ms"] > 0.0)
+    assert np.all(result["prominence_V"] > 0.0)
+    assert np.all(result["area_Vms"] > 0.0)
+    assert np.all(result["start_idx"] <= result["peak_idx"])
+    assert np.all(result["peak_idx"] <= result["end_idx"])
+    for key in ("left_base_idx", "right_base_idx", "start_idx", "end_idx"):
+        assert key in result
+        assert result[key].size == expected_peaks
     assert result["width_ms"].dtype == np.float32
+
+
+def test_detect_peaks_channel_v2_rejects_non_positive_or_non_finite_fs() -> None:
+    """Reject invalid sampling frequency values at API boundary."""
+    config = resolve_detector_config(DetectorPreset.BALANCED)
+    signal = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    for fs in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="fs"):
+            detect_peaks_channel_v2(signal=signal, fs=fs, config=config)

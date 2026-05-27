@@ -7,6 +7,8 @@ from scipy.signal import find_peaks, peak_widths
 
 from tfads.analysis import DetectorConfig
 
+_TRAPEZOID = getattr(np, "trapezoid", np.trapz)
+
 
 def _empty_peak_result_v2() -> dict[str, np.ndarray]:
     """Return an empty peak result payload with stable dtypes."""
@@ -29,6 +31,8 @@ def detect_peaks_channel_v2(
     config: DetectorConfig,
 ) -> dict[str, np.ndarray]:
     """Detect peaks and extract v2 features for a single channel."""
+    if not np.isfinite(fs) or fs <= 0.0:
+        raise ValueError("fs must be a positive finite float")
     config.validate()
     signal_f32 = np.asarray(signal, dtype=np.float32)
     if signal_f32.size == 0:
@@ -59,7 +63,7 @@ def detect_peaks_channel_v2(
         start = int(start_idx[i])
         end = int(end_idx[i])
         seg = signal_f32[start : end + 1]
-        area_vms[i] = np.float32(np.trapz(seg, dx=float(sample_to_ms)))
+        area_vms[i] = np.float32(_TRAPEZOID(seg, dx=float(sample_to_ms)))
 
     return {
         "peak_idx": peak_idx.astype(np.int32),
