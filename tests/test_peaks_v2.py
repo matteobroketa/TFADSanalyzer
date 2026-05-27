@@ -67,6 +67,14 @@ def test_detect_peaks_v2_reports_timing_and_qc_summary() -> None:
     result = detect_peaks_v2(data=data, fs=fs, config=config)
 
     assert "timings" in result
+    assert result["timings"]["total_s"] >= 0.0
     assert "channels" in result["timings"]
     assert len(result["channels"]) == 3
+    assert len(result["timings"]["channels"]) == len(result["channels"])
+    for idx, entry in enumerate(result["timings"]["channels"]):
+        assert "channel_index" in entry
+        assert entry["channel_index"] == idx
+        assert entry["total_s"] >= 0.0
     assert "rejections" in result["summary"]
+    assert "total" in result["summary"]["rejections"]
+    assert isinstance(result["summary"]["rejections"]["total"], int)

@@ -86,12 +86,15 @@ def detect_peaks_v2(
     config: DetectorConfig,
 ) -> dict[str, object]:
     """Run v2 peak detection per channel and return timing/QC summary payloads."""
+    if not np.isfinite(fs) or fs <= 0.0:
+        raise ValueError("fs must be a positive finite float")
     data_f32 = np.asarray(data, dtype=np.float32)
     if data_f32.ndim != 2:
         raise ValueError("data must be a 2D array shaped (channels, samples)")
 
     channels: list[dict[str, np.ndarray]] = []
     channel_timings: list[dict[str, float | int]] = []
+    rejected_total = 0
 
     t_start = perf_counter()
     for channel_index, channel_signal in enumerate(data_f32):
@@ -103,6 +106,7 @@ def detect_peaks_v2(
         )
         channel_total = perf_counter() - t_channel_start
         channels.append(channel_result)
+        rejected_total += int(channel_result.get("rejected_count", 0))
         channel_timings.append(
             {
                 "channel_index": int(channel_index),
@@ -119,7 +123,7 @@ def detect_peaks_v2(
         },
         "summary": {
             "rejections": {
-                "total": 0,
+                "total": int(rejected_total),
             }
         },
     }
