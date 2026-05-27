@@ -5,7 +5,6 @@ Qt-based UI with docking layout, timeline view, scatter plots, and controls pane
 
 from __future__ import annotations
 
-import concurrent.futures as cf
 import time
 from pathlib import Path
 from typing import Optional
@@ -37,7 +36,8 @@ from PySide6.QtWidgets import (
 )
 
 from tfads.io.loader import load_trace
-from tfads.peaks.detect import detect_peaks_channel
+from tfads.analysis.model import DetectorConfigOverride, DetectorPreset, resolve_detector_config
+from tfads.peaks.engine_v2 import detect_peaks_channel_v2, detect_peaks_v2
 from tfads.gating.engine import apply_gating, validate_gates
 from tfads.settings.session import SessionManager
 from tfads.viz.timeline import TimelineView, COLORS, CHANNEL_NAMES, CHANNEL_COLORS
@@ -71,46 +71,40 @@ class AnalysisWorker(QThread):
         try:
             n_channels = self.data.shape[0]
             thresh_up = np.float32(self.thresh_up)
-            thresh_low = np.float32(self.thresh_low)
             min_spacing = np.float32(self.min_spacing_ms)
+            min_peak_distance_samples = max(
+                1, int(round(float(min_spacing) * float(self.fs) / 1000.0))
+            )
+            config = resolve_detector_config(
+                DetectorPreset.BALANCED,
+                overrides=DetectorConfigOverride(
+                    name="ui-balanced",
+                    prominence_min=float(thresh_up),
+                    min_peak_distance_samples=min_peak_distance_samples,
+                ),
+            )
 
             # Warm-up compile so the first channel does not sit at 0% for long.
             self.stage.emit("Compiling analysis engine...")
-            _ = detect_peaks_channel(
+            _ = detect_peaks_channel_v2(
                 signal=np.zeros(16, dtype=np.float32),
                 fs=self.fs,
-                thresh_up=thresh_up,
-                thresh_low=thresh_low,
-                min_spacing_ms=min_spacing,
+                config=config,
             )
 
             self.progress.emit(2)
             self.stage.emit("Analyzing channels...")
-
-            def _run_channel(ch_idx: int):
-                t0 = time.perf_counter()
-                result = detect_peaks_channel(
-                    signal=self.data[ch_idx],
-                    fs=self.fs,
-                    thresh_up=thresh_up,
-                    thresh_low=thresh_low,
-                    min_spacing_ms=min_spacing,
-                )
-                return ch_idx, result, (time.perf_counter() - t0)
-
-            results = [None] * n_channels
-            completed = 0
-            workers = max(1, min(n_channels, 3))
-            with cf.ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [pool.submit(_run_channel, ch) for ch in range(n_channels)]
-                for fut in cf.as_completed(futures):
-                    ch_idx, result, elapsed_s = fut.result()
-                    results[ch_idx] = result
-                    completed += 1
-                    pct = min(100, int(2 + completed / n_channels * 98))
-                    self.progress.emit(pct)
-                    self.stage.emit(f"PMT-{ch_idx + 1} done ({elapsed_s:.1f}s)")
-            self.finished.emit(results)
+            t0 = time.perf_counter()
+            result_payload = detect_peaks_v2(data=self.data, fs=self.fs, config=config)
+            elapsed_s = time.perf_counter() - t0
+            channel_timings = result_payload.get("timings", {}).get("channels", [])
+            for timing in channel_timings:
+                ch_idx = int(timing.get("channel_index", 0))
+                ch_total = float(timing.get("total_s", 0.0))
+                self.stage.emit(f"PMT-{ch_idx + 1} done ({ch_total:.1f}s)")
+            self.progress.emit(100)
+            self.stage.emit(f"Analysis complete ({elapsed_s:.1f}s)")
+            self.finished.emit(result_payload)
         except Exception as e:
             self.error.emit(str(e))
 
@@ -126,6 +120,8 @@ class MainWindow(QMainWindow):
         self._fs: float = 10_000_000
         self._peak_results = []
         self._masks = []
+        self._analysis_summary: dict = {}
+        self._analysis_timings: dict = {}
         self._session = SessionManager()
         self._analysis_thread: Optional[AnalysisWorker] = None
         self._primary_gates = {
@@ -700,6 +696,8 @@ class MainWindow(QMainWindow):
 
     def _clear_analysis_panels(self):
         """Clear gating/summary plots when analysis is invalidated."""
+        self._analysis_summary = {}
+        self._analysis_timings = {}
         for panel in self.scatter_panels:
             panel.update_plot(np.array([]), np.array([]))
         self.area_scatter.update_plot(np.array([]), np.array([]))
@@ -752,6 +750,8 @@ class MainWindow(QMainWindow):
             channel_results = peak_results.get("channels", [])
             summary = peak_results.get("summary", {})
             timings = peak_results.get("timings", {})
+        self._analysis_summary = summary if isinstance(summary, dict) else {}
+        self._analysis_timings = timings if isinstance(timings, dict) else {}
         self._peak_results = [
             self._normalize_channel_result(ch_result) for ch_result in channel_results
         ]
@@ -763,7 +763,6 @@ class MainWindow(QMainWindow):
 
         # Apply gates
         self._update_gating()
-        self._update_overview_labels(summary=summary, timings=timings)
 
         total_peaks = sum(len(r["peak_idx"]) for r in self._peak_results)
         self.status_bar.showMessage(
@@ -1128,6 +1127,9 @@ class MainWindow(QMainWindow):
 
         # Update spacing histogram
         self._update_spacing_histogram()
+        self._update_overview_labels(
+            summary=self._analysis_summary, timings=self._analysis_timings
+        )
 
         self._session.set_primary_gates(amp_min, amp_max, width_min, width_max)
         self._session.set_secondary_gates(self._secondary_enabled, area_min, area_max)

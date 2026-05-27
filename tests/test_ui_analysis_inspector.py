@@ -38,7 +38,21 @@ def _make_v2_channel(height_values: list[float]) -> dict[str, np.ndarray]:
     }
 
 
-def test_analysis_inspector_overview_updates_for_v2_results(qapp):
+def _make_legacy_channel(amplitude_values: list[float]) -> dict[str, np.ndarray]:
+    n = len(amplitude_values)
+    peak_idx = np.arange(n, dtype=np.int32)
+    amplitude = np.array(amplitude_values, dtype=np.float32)
+    widths = np.full(n, 0.2, dtype=np.float32)
+    area = amplitude * np.float32(0.04)
+    return {
+        "peak_idx": peak_idx,
+        "amplitude": amplitude,
+        "width_ms": widths,
+        "area": area,
+    }
+
+
+def test_analysis_inspector_tabs_and_overview_updates_for_v2_results(qapp):
     window = MainWindow()
 
     tab_names = [
@@ -78,6 +92,51 @@ def test_analysis_inspector_overview_updates_for_v2_results(qapp):
     assert "Detected 2" in window.overview_labels[0].text()
     assert "Detected 1" in window.overview_labels[1].text()
     assert "Detected 3" in window.overview_labels[2].text()
+    assert "Selected 2" in window.overview_labels[0].text()
     assert "Rejected 2" in window.overview_summary_label.text()
+    assert "0.014s" in window.performance_summary_label.text()
+
+    window.close()
+
+
+def test_analysis_inspector_overview_handles_legacy_payload(qapp):
+    window = MainWindow()
+
+    legacy_payload = [
+        _make_legacy_channel([0.20, 0.50]),
+        _make_legacy_channel([0.40]),
+        _make_legacy_channel([0.30, 0.45, 0.55]),
+    ]
+    window._on_analysis_finished(legacy_payload)
+
+    assert "Detected 2" in window.overview_labels[0].text()
+    assert "Detected 1" in window.overview_labels[1].text()
+    assert "Detected 3" in window.overview_labels[2].text()
+    assert "Rejected 0" in window.overview_summary_label.text()
+    assert "0.000s" in window.performance_summary_label.text()
+
+    window.close()
+
+
+def test_analysis_inspector_selected_counts_refresh_after_gating_update(qapp):
+    window = MainWindow()
+    result_payload = {
+        "channels": [
+            _make_v2_channel([0.30, 0.55]),
+            _make_v2_channel([0.45]),
+            _make_v2_channel([0.25, 0.35, 0.40]),
+        ],
+        "summary": {"rejections": {"total": 0}},
+        "timings": {"total_s": 0.010, "channels": []},
+    }
+    window._on_analysis_finished(result_payload)
+
+    assert "Selected 2" in window.overview_labels[0].text()
+
+    window._primary_gates["width_min"] = 0.21
+    window._primary_gates["width_max"] = 50.0
+    window._update_gating()
+
+    assert "Selected 0" in window.overview_labels[0].text()
 
     window.close()
