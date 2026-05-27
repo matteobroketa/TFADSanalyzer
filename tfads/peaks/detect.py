@@ -9,7 +9,8 @@ import warnings
 
 import numpy as np
 
-from tfads.analysis import DetectorConfig, DetectorPreset, resolve_detector_config
+from tfads.analysis import DetectorPreset, resolve_detector_config
+from tfads.analysis.model import DetectorConfigOverride
 from tfads.peaks.engine_v2 import detect_peaks_channel_v2
 
 
@@ -58,7 +59,7 @@ def detect_peaks_channel(
     min_peak_distance_samples = max(1, int(round(float(min_spacing_ms) * fs / 1000.0)))
     config = resolve_detector_config(
         DetectorPreset.BALANCED,
-        overrides=DetectorConfig(
+        overrides=DetectorConfigOverride(
             name="legacy-wrapper",
             prominence_min=float(thresh_up),
             min_peak_distance_samples=min_peak_distance_samples,

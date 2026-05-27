@@ -1,6 +1,7 @@
 """Tests for TFADS public API."""
 
 import numpy as np
+import pytest
 
 from tfads.api import load_data, detect_peaks, apply_gates, export_results
 
@@ -66,14 +67,28 @@ class TestAPI:
         # Add a peak to channel 0
         data[0, 4950:5050] = 0.5
 
-        results = detect_peaks(
-            data, fs, thresh_up=0.1, thresh_low=0.09, min_spacing_ms=0.1
-        )
+        results = detect_peaks(data, fs, thresh_up=0.1, min_spacing_ms=0.1)
 
         assert len(results) == 3
         assert len(results[0]["peak_idx"]) >= 1
         assert "height_V" in results[0]
         assert "prominence_V" in results[0]
+
+    def test_detect_peaks_thresh_low_deprecation_warning(self):
+        """Test thresh_low emits deprecation warning and is ignored by v2."""
+        fs = 10_000_000
+        data = np.zeros((3, 5000), dtype=np.float32)
+        data[0, 2500] = 0.5
+
+        with pytest.warns(
+            DeprecationWarning,
+            match="thresh_low.*ignored in v2",
+        ):
+            results = detect_peaks(
+                data, fs, thresh_up=0.1, thresh_low=0.09, min_spacing_ms=0.1
+            )
+
+        assert len(results) == 3
 
     def test_apply_gates_api(self):
         """Test gating via API."""

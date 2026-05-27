@@ -9,6 +9,7 @@ This module exposes high-level functions for downstream custom analyses:
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import Optional
 
@@ -16,10 +17,10 @@ import numpy as np
 import pandas as pd
 
 from tfads.analysis import (
-    DetectorConfig,
     DetectorPreset,
     resolve_detector_config,
 )
+from tfads.analysis.model import DetectorConfigOverride
 from tfads.peaks.engine_v2 import detect_peaks_v2
 from tfads.io.loader import load_trace
 from tfads.gating.engine import apply_gating
@@ -85,28 +86,38 @@ def detect_peaks(
     fs : float
         Sampling frequency in Hz.
     thresh_up : float
-        Upper threshold for peak detection (V).
+        Minimum peak prominence proxy used to configure v2 detection (V).
     thresh_low : float, optional
-        Lower threshold for hysteresis. Defaults to thresh_up - 0.01 V.
+        Legacy hysteresis parameter retained for compatibility.
+        Ignored by v2 detection and will raise a ``DeprecationWarning`` when set.
     min_spacing_ms : float
-        Minimum peak spacing in milliseconds.
+        Minimum spacing between peaks in milliseconds.
 
     Returns
     -------
     list[dict]
         One dict per channel with keys:
             - "peak_idx": np.ndarray of peak maximum indices
-            - "amplitude": np.ndarray of peak amplitudes (V)
+            - "height_V": np.ndarray of peak heights (V)
             - "width_ms": np.ndarray of peak widths (ms)
-            - "area": np.ndarray of peak areas (V·ms)
+            - "area_Vms": np.ndarray of peak areas (V·ms)
+            - "prominence_V": np.ndarray of peak prominences (V)
+            - "left_base_idx": np.ndarray of left prominence-base indices
+            - "right_base_idx": np.ndarray of right prominence-base indices
             - "start_idx": np.ndarray of start sample indices
             - "end_idx": np.ndarray of end sample indices
     """
-    _ = thresh_low  # Deprecated compatibility arg; v2 uses prominence/distance.
+    if thresh_low is not None:
+        warnings.warn(
+            "detect_peaks(..., thresh_low=...) is deprecated and ignored in v2; "
+            "v2 detection uses prominence/distance semantics.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     min_peak_distance_samples = max(1, int(round(min_spacing_ms * fs / 1000.0)))
     config = resolve_detector_config(
         DetectorPreset.BALANCED,
-        overrides=DetectorConfig(
+        overrides=DetectorConfigOverride(
             name="api-balanced",
             prominence_min=float(thresh_up),
             min_peak_distance_samples=min_peak_distance_samples,
