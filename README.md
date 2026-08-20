@@ -7,11 +7,12 @@ TFADS-Analysis is a Python desktop application for TFADS peak analysis with a be
 - Loads multi-channel PMT traces from `csv`, `tsv`, `xls/xlsx`, `fcs`, `h5/hdf5`, `tdms`, and binary sources.
 - Detects peaks with prominence + minimum spacing logic (`scipy.signal.find_peaks`) and robust boundary extraction.
 - Computes v2 metrics: height, width, area, prominence, peak/base/boundary indices.
-- Supports three PMT channels with independent trace display and shared analysis controls.
+- Supports arbitrary channel counts with independent trace display and shared analysis controls.
 - Provides primary and secondary gating views.
 - Adds inclusive time-window gating from the timeline.
 - Supports timeline time scaling (`time_scale`) for datasets with known export timing bugs.
 - Exports selected peaks to CSV/Excel with v2 reproducibility metadata columns.
+- Converts loaded Excel traces to FCS 3.0, with an optional source-folder prompt on ingest and a later raw-data export action.
 - Saves/loads sessions (thresholds, gates, time-scale, display settings).
 
 ## Current UI Features
@@ -28,6 +29,11 @@ TFADS-Analysis is a Python desktop application for TFADS peak analysis with a be
   - color picker
   - opacity
 - Time-gate regions (inclusive) for downstream gating/export
+- Load-time QC summary for finite values, constant channels, duration, and shape
+- Sortable Peak Table linked to the focused timeline peak and scatter point
+- Cooperative analysis cancellation with per-channel progress reporting
+- Detector presets (Sensitive/Balanced/Conservative) with configurable width relative height
+- Atomic session saves with a recoverable backup and a last-autosave restore action
 
 ## Installation
 
@@ -76,11 +82,13 @@ python -m tfads.app
 ## Basic Usage
 
 1. Open a data file.
-2. Adjust detection settings (threshold/prominence proxy and minimum spacing).
-3. Run analysis.
-4. Draw/update gates in scatter plots.
-5. Add timeline time gates if needed.
-6. Export selected peaks.
+2. When opening an `.xlsx`/`.xls`, optionally save an FCS 3.0 copy beside it.
+3. Choose a detector preset and adjust threshold/prominence, minimum spacing, and width relative height.
+4. Run analysis.
+5. Review the load-time QC summary, then draw/update gates in scatter plots.
+6. Select any row in the Peak Table to focus that peak across the timeline and scatter view.
+7. Add timeline time gates if needed; use Cancel Analysis if a long run needs to stop.
+8. Export selected peaks or the raw trace as FCS later from the File menu; exports include detector configuration metadata.
 
 ## Programmatic API
 
@@ -91,6 +99,11 @@ data = load_data("path/to/file.csv", fs=10_000_000)
 peaks = detect_peaks(data["data"], data["fs"])
 masks = apply_gates(peaks)
 export_results(peaks, masks, fs=data["fs"], output_path="peaks.csv")
+
+# Optional raw-trace FCS export (channels x samples)
+from tfads import write_fcs
+
+write_fcs(data["data"], "trace.fcs", fs=data["fs"], source_name="trace.xlsx")
 ```
 
 ### v2 Export Schema

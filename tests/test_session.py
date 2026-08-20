@@ -199,6 +199,20 @@ class TestSessionManager:
         assert loaded["version"] == "2.0.0"
         assert loaded["detector"] == {"preset": "balanced", "advanced": {}}
 
+    def test_load_json_backfills_partial_nested_schema(self, tmp_path):
+        """Partially populated sessions receive missing nested defaults."""
+        json_path = tmp_path / "partial_session.json"
+        with open(json_path, "w") as f:
+            json.dump({"version": "2.0.0", "gating": {}}, f)
+
+        mgr = SessionManager()
+        mgr.load_json(json_path)
+        loaded = mgr.get_session()
+
+        assert loaded["gating"]["primary"]["amp_max"] == 50.0
+        assert loaded["data"]["fs"] == 10_000_000
+        assert loaded["channel_display"]["2"]["visible"] is True
+
     def test_load_json_preserves_newer_major_version(self, tmp_path):
         """Test schema migration does not rewrite newer major session version."""
         newer_session = {
@@ -273,6 +287,22 @@ class TestSessionManager:
         mgr2 = SessionManager()
         mgr2.load(out_path)
         assert mgr2.session["detector"]["preset"] == "conservative"
+
+    def test_save_creates_atomic_backup_of_previous_session(self, tmp_path):
+        """Protect an existing session when a newer save replaces it."""
+        out_path = tmp_path / "session.json"
+        mgr = SessionManager()
+        mgr.set_thresholds(0.2, 0.1)
+        mgr.save(out_path)
+
+        mgr.set_thresholds(0.4, 0.3)
+        mgr.save(out_path)
+
+        backup = out_path.with_suffix(".json.bak")
+        assert backup.exists()
+        backup_mgr = SessionManager()
+        backup_mgr.load(backup)
+        assert backup_mgr.session["thresholds"]["thresh_up"] == 0.2
 
     def test_save_load_yaml(self, tmp_path):
         """Test saving and loading YAML session."""

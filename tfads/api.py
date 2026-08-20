@@ -9,6 +9,7 @@ This module exposes high-level functions for downstream custom analyses:
 
 from __future__ import annotations
 
+import json
 import warnings
 from pathlib import Path
 from typing import Optional
@@ -23,7 +24,7 @@ from tfads.analysis import (
 from tfads.analysis.model import DetectorConfigOverride
 from tfads.peaks.engine_v2 import detect_peaks_v2
 from tfads.io.loader import load_trace
-from tfads.gating.engine import apply_gating
+from tfads.gating.engine import apply_gating, validate_gates
 
 
 def load_data(
@@ -54,6 +55,8 @@ def load_data(
         }
     """
     filepath = Path(filepath)
+    if not np.isfinite(fs) or fs <= 0.0:
+        raise ValueError("fs must be a positive finite float")
     data, resolved_fs = load_trace(filepath, fs, return_fs=True)
 
     if gains:
@@ -107,6 +110,13 @@ def detect_peaks(
             - "start_idx": np.ndarray of start sample indices
             - "end_idx": np.ndarray of end sample indices
     """
+    data = np.asarray(data)
+    if data.ndim != 2:
+        raise ValueError("data must be a 2D array shaped (channels, samples)")
+    if data.shape[0] == 0 or data.shape[1] == 0:
+        raise ValueError("data must contain at least one channel and one sample")
+    if not np.all(np.isfinite(data)):
+        raise ValueError("data must contain only finite numeric values")
     if not np.isfinite(fs) or fs <= 0.0:
         raise ValueError("fs must be a positive finite float")
     if not np.isfinite(thresh_up) or thresh_up <= 0.0:
@@ -165,6 +175,18 @@ def apply_gates(
         One boolean mask per channel (True = peak passes gates).
     """
     masks = []
+    resolved_area_min = 0.0 if area_min is None else float(area_min)
+    resolved_area_max = float("inf") if area_max is None else float(area_max)
+    amp_min, amp_max, width_min, width_max, resolved_area_min, resolved_area_max = (
+        validate_gates(
+            float(amp_min),
+            float(amp_max),
+            float(width_min),
+            float(width_max),
+            resolved_area_min,
+            resolved_area_max,
+        )
+    )
     for ch_result in peak_results:
         amplitude = ch_result.get("height_V", ch_result.get("amplitude"))
         area = ch_result.get("area_Vms", ch_result.get("area"))
@@ -180,8 +202,8 @@ def apply_gates(
             amp_max=amp_max,
             width_min=width_min,
             width_max=width_max,
-            area_min=area_min if secondary_enabled else 0.0,
-            area_max=area_max if secondary_enabled else float("inf"),
+            area_min=resolved_area_min if secondary_enabled else 0.0,
+            area_max=resolved_area_max if secondary_enabled else float("inf"),
             secondary_enabled=secondary_enabled,
         )
         masks.append(mask)
@@ -194,6 +216,7 @@ def export_results(
     fs: float = 10_000_000,
     time_scale: float = 1.0,
     detector_preset: str = "balanced",
+    detector_config: Optional[dict] = None,
     processing_version: str = "2.0.0",
     output_path: Optional[str | Path] = None,
     format: str = "csv",
@@ -212,6 +235,8 @@ def export_results(
         Multiplier applied to exported time columns to match timeline scaling.
     detector_preset : str
         Detector preset label exported for reproducibility metadata.
+    detector_config : dict, optional
+        Resolved advanced detector settings serialized into the export metadata.
     processing_version : str
         Processing/schema version exported for reproducibility metadata.
     output_path : str or Path, optional
@@ -225,12 +250,31 @@ def export_results(
         The peak table DataFrame. None if output_path is provided and format
         is used for file export.
     """
+    if not np.isfinite(fs) or fs <= 0.0:
+        raise ValueError("fs must be a positive finite float")
+    if not np.isfinite(time_scale) or time_scale <= 0.0:
+        raise ValueError("time_scale must be a positive finite float")
+    export_format = str(format).lower().lstrip(".")
+    if export_format not in {"csv", "excel", "xlsx", "xls"}:
+        raise ValueError(f"Unsupported format: {format}")
+    if masks is not None and len(masks) != len(peak_results):
+        raise ValueError("masks must contain one mask per channel")
+
     rows = []
     channel_names = ["PMT-1", "PMT-2", "PMT-3"]
-    time_scale = max(float(time_scale), 1e-12)
+    time_scale = float(time_scale)
+    detector_config_json = (
+        json.dumps(detector_config, sort_keys=True, separators=(",", ":"))
+        if detector_config is not None
+        else "{}"
+    )
 
     for ch_idx, ch_result in enumerate(peak_results):
         n_peaks = len(ch_result["peak_idx"])
+        if masks is not None and len(masks[ch_idx]) != n_peaks:
+            raise ValueError(
+                f"mask length for channel {ch_idx} does not match peak count"
+            )
         height = ch_result.get("height_V", ch_result.get("amplitude"))
         area = ch_result.get("area_Vms", ch_result.get("area"))
         if height is None or area is None:
@@ -266,11 +310,12 @@ def export_results(
                     int(right_base_idx[i]) if right_base_idx is not None else np.nan
                 ),
                 "detector_preset": str(detector_preset),
+                "detector_config": detector_config_json,
                 "processing_version": str(processing_version),
             }
             # Legacy alias retained for compatibility.
             row["amplitude_V"] = row["height_V"]
-            if masks and ch_idx < len(masks) and i < len(masks[ch_idx]):
+            if masks is not None:
                 row["selected"] = bool(masks[ch_idx][i])
             else:
                 row["selected"] = True
@@ -292,18 +337,17 @@ def export_results(
         "right_base_index",
         "selected",
         "detector_preset",
+        "detector_config",
         "processing_version",
     ]
     df = df.reindex(columns=export_columns)
 
     if output_path is not None:
         output_path = Path(output_path)
-        if format == "csv":
+        if export_format == "csv":
             df.to_csv(output_path, index=False)
-        elif format == "excel":
+        elif export_format in ("excel", "xlsx", "xls"):
             df.to_excel(str(output_path), index=False)
-        else:
-            raise ValueError(f"Unsupported format: {format}")
         return None
 
     return df

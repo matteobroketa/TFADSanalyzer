@@ -95,6 +95,12 @@ def test_analysis_inspector_tabs_and_overview_updates_for_v2_results(qapp):
     assert "Selected 2" in window.overview_labels[0].text()
     assert "Rejected 2" in window.overview_summary_label.text()
     assert "0.014s" in window.performance_summary_label.text()
+    assert window.peak_table.rowCount() == 6
+    assert "6 detected peaks" in window.peak_table_summary_label.text()
+
+    window.peak_table.selectRow(0)
+    qapp.processEvents()
+    assert "Focused" in window.peak_detail_label.text()
 
     window.close()
 
@@ -147,4 +153,20 @@ def test_apply_session_updates_detector_preset_runtime_state(qapp):
     window._session.session["detector"]["preset"] = "conservative"
     window._apply_session()
     assert window._detector_preset == "conservative"
+    window.close()
+
+
+def test_channel_controls_resize_for_non_three_channel_data(qapp):
+    """Channel controls and inspector panels follow arbitrary input widths."""
+    window = MainWindow()
+
+    window._configure_channel_count(4)
+
+    assert window._n_channels == 4
+    assert len(window.gain_spinboxes) == 4
+    assert len(window.channel_visible_checks) == 4
+    assert len(window.scatter_panels) == 4
+    assert len(window.overview_labels) == 4
+    assert window.pmt_selector.maximum() == 4
+
     window.close()

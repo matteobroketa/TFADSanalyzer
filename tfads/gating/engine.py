@@ -44,8 +44,19 @@ def apply_gating(
     np.ndarray
         Boolean mask (True = peak passes all gates).
     """
+    amplitude = np.asarray(amplitude)
+    width_ms = np.asarray(width_ms)
+    area = np.asarray(area)
+    if amplitude.ndim != 1 or width_ms.ndim != 1 or area.ndim != 1:
+        raise ValueError("amplitude, width_ms, and area must be one-dimensional")
+    if not (len(amplitude) == len(width_ms) == len(area)):
+        raise ValueError("amplitude, width_ms, and area must have equal lengths")
+    if not all(
+        np.issubdtype(values.dtype, np.number) for values in (amplitude, width_ms, area)
+    ):
+        raise TypeError("amplitude, width_ms, and area must be numeric")
     if len(amplitude) == 0:
-        return np.array([], dtype=bool)
+        return np.empty(0, dtype=bool)
 
     # Primary gates
     mask = (
@@ -79,6 +90,11 @@ def validate_gates(
     tuple
         (amp_min, amp_max, width_min, width_max, area_min, area_max)
     """
+    limits = (amp_min, amp_max, width_min, width_max, area_min)
+    if not all(np.isfinite(value) for value in limits) or not (
+        np.isfinite(area_max) or area_max == float("inf")
+    ):
+        raise ValueError("gate limits must be finite, except area_max may be infinity")
     if amp_min > amp_max:
         amp_min, amp_max = amp_max, amp_min
     if width_min > width_max:

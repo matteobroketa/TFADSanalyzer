@@ -10,43 +10,73 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QStandardPaths, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QKeySequence
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QColorDialog,
+    QComboBox,
     QDockWidget,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QMainWindow,
     QMessageBox,
     QPushButton,
     QScrollArea,
     QSpinBox,
-    QDoubleSpinBox,
     QStatusBar,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QToolBar,
     QVBoxLayout,
     QWidget,
 )
 
-from tfads.io.loader import load_trace
 from tfads import __version__
 from tfads.analysis.model import (
     DetectorConfigOverride,
     DetectorPreset,
     resolve_detector_config,
 )
-from tfads.peaks.engine_v2 import detect_peaks_channel_v2, detect_peaks_v2
 from tfads.gating.engine import apply_gating, validate_gates
+from tfads.io.diagnostics import summarize_trace
+from tfads.io.fcs_writer import FCSWriteError, write_fcs
+from tfads.io.loader import load_trace
+from tfads.peaks.engine_v2 import (
+    DetectionCancelled,
+    detect_peaks_channel_v2,
+    detect_peaks_v2,
+)
 from tfads.settings.session import SessionManager
-from tfads.viz.timeline import TimelineView, COLORS, CHANNEL_NAMES, CHANNEL_COLORS
 from tfads.viz.scatter import ScatterPlotPanel, SpacingHistogramPanel
+from tfads.viz.timeline import CHANNEL_COLORS, CHANNEL_NAMES, COLORS, TimelineView
+
+
+class _SortableTableItem(QTableWidgetItem):
+    """Table item that sorts by its numeric value when one is supplied."""
+
+    def __init__(self, text: str, sort_value=None):
+        super().__init__(text)
+        if sort_value is not None:
+            self.setData(Qt.UserRole + 1, sort_value)
+
+    def __lt__(self, other):
+        left = self.data(Qt.UserRole + 1)
+        right = other.data(Qt.UserRole + 1)
+        if left is not None and right is not None:
+            try:
+                return left < right
+            except TypeError:
+                pass
+        return super().__lt__(other)
 
 
 class AnalysisWorker(QThread):
@@ -56,6 +86,7 @@ class AnalysisWorker(QThread):
     stage = Signal(str)
     finished = Signal(object)  # peak_results
     error = Signal(str)
+    cancelled = Signal()
 
     def __init__(
         self,
@@ -65,6 +96,7 @@ class AnalysisWorker(QThread):
         thresh_low: float,
         min_spacing_ms: float,
         detector_preset: str = "balanced",
+        rel_height: float = 0.5,
     ):
         super().__init__()
         self.data = data
@@ -73,6 +105,24 @@ class AnalysisWorker(QThread):
         self.thresh_low = thresh_low
         self.min_spacing_ms = min_spacing_ms
         self.detector_preset = detector_preset
+        self.rel_height = rel_height
+        self._cancel_requested = False
+
+    def request_cancel(self):
+        """Request cancellation at the next safe channel boundary."""
+        self._cancel_requested = True
+
+    def _is_cancelled(self) -> bool:
+        return bool(self._cancel_requested)
+
+    def _report_channel_progress(self, completed: int, total: int):
+        """Translate engine progress into a UI-friendly 2-100% range."""
+        if self._is_cancelled():
+            return
+        total = max(1, int(total))
+        pct = 2 + int(round(96.0 * float(completed) / float(total)))
+        self.progress.emit(min(98, max(2, pct)))
+        self.stage.emit(f"Analyzed PMT-{completed} of {total}...")
 
     def run(self):
         try:
@@ -91,6 +141,7 @@ class AnalysisWorker(QThread):
                     name="ui-balanced",
                     prominence_min=float(thresh_up),
                     min_peak_distance_samples=min_peak_distance_samples,
+                    rel_height=float(self.rel_height),
                 ),
             )
 
@@ -105,7 +156,15 @@ class AnalysisWorker(QThread):
             self.progress.emit(2)
             self.stage.emit("Analyzing channels...")
             t0 = time.perf_counter()
-            result_payload = detect_peaks_v2(data=self.data, fs=self.fs, config=config)
+            result_payload = detect_peaks_v2(
+                data=self.data,
+                fs=self.fs,
+                config=config,
+                progress_callback=self._report_channel_progress,
+                cancel_callback=self._is_cancelled,
+            )
+            if self._is_cancelled():
+                raise DetectionCancelled("Peak detection cancelled")
             elapsed_s = time.perf_counter() - t0
             channel_timings = result_payload.get("timings", {}).get("channels", [])
             for timing in channel_timings:
@@ -115,6 +174,8 @@ class AnalysisWorker(QThread):
             self.progress.emit(100)
             self.stage.emit(f"Analysis complete ({elapsed_s:.1f}s)")
             self.finished.emit(result_payload)
+        except DetectionCancelled:
+            self.cancelled.emit()
         except Exception as e:
             self.error.emit(str(e))
 
@@ -128,10 +189,12 @@ class MainWindow(QMainWindow):
         self._raw_data: Optional[np.ndarray] = None
         self._data_filepath: Optional[str] = None
         self._fs: float = 10_000_000
+        self._n_channels = 3
         self._peak_results = []
         self._masks = []
         self._analysis_summary: dict = {}
         self._analysis_timings: dict = {}
+        self._data_qc: dict[str, object] = {}
         self._session = SessionManager()
         self._analysis_thread: Optional[AnalysisWorker] = None
         self._primary_gates = {
@@ -148,6 +211,7 @@ class MainWindow(QMainWindow):
         self._time_gates: list[tuple[float, float]] = []
         self._time_scale = 1.0
         self._detector_preset = "balanced"
+        self._detector_rel_height = 0.5
         self._channel_display = {
             idx: {
                 "visible": True,
@@ -157,6 +221,11 @@ class MainWindow(QMainWindow):
             }
             for idx in range(3)
         }
+        self._recovery_path = self._default_recovery_path()
+        self._recovery_timer = QTimer(self)
+        self._recovery_timer.setSingleShot(True)
+        self._recovery_timer.setInterval(750)
+        self._recovery_timer.timeout.connect(self._write_recovery_session)
 
         self._setup_ui()
         self._setup_menu()
@@ -176,6 +245,16 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.central_widget)
         self.main_layout = QHBoxLayout(self.central_widget)
         self.main_layout.setContentsMargins(4, 4, 4, 4)
+
+    @staticmethod
+    def _default_recovery_path() -> Path:
+        """Return the per-user autosave path without touching the repository."""
+        app_dir = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.AppLocalDataLocation
+        )
+        if not app_dir:
+            app_dir = str(Path.home() / ".tfads-analysis")
+        return Path(app_dir) / "session-recovery.json"
 
     def _setup_menu(self):
         """Create menu bar."""
@@ -199,6 +278,11 @@ class MainWindow(QMainWindow):
         self.action_load_session.triggered.connect(self._on_load_session)
         file_menu.addAction(self.action_load_session)
 
+        self.action_restore_recovery = QAction("Restore Last Autosave", self)
+        self.action_restore_recovery.triggered.connect(self._on_restore_recovery)
+        self.action_restore_recovery.setEnabled(self._recovery_path.exists())
+        file_menu.addAction(self.action_restore_recovery)
+
         file_menu.addSeparator()
 
         self.action_export_csv = QAction("Export &Peaks (CSV)...", self)
@@ -210,6 +294,11 @@ class MainWindow(QMainWindow):
         self.action_export_excel.setShortcut(QKeySequence("Ctrl+Shift+E"))
         self.action_export_excel.triggered.connect(self._on_export_excel)
         file_menu.addAction(self.action_export_excel)
+
+        self.action_export_fcs = QAction("Export Raw Data (FCS)...", self)
+        self.action_export_fcs.setShortcut(QKeySequence("Ctrl+Alt+E"))
+        self.action_export_fcs.triggered.connect(self._on_export_fcs)
+        file_menu.addAction(self.action_export_fcs)
 
         self.action_export_figures = QAction("Export &Figures...", self)
         self.action_export_figures.triggered.connect(self._on_export_figures)
@@ -247,12 +336,46 @@ class MainWindow(QMainWindow):
         toolbar.addAction(self.action_run_analysis)
         toolbar.addSeparator()
         toolbar.addAction(self.action_export_csv)
+        toolbar.addAction(self.action_export_fcs)
 
     def _setup_status_bar(self):
         """Create status bar."""
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
         self.status_bar.showMessage("Ready")
+
+    def _schedule_recovery_save(self):
+        """Debounce autosave so frequent control edits do not write repeatedly."""
+        if hasattr(self, "_recovery_timer"):
+            self._recovery_timer.start()
+
+    def _write_recovery_session(self):
+        """Persist a crash-recovery snapshot outside the repository."""
+        try:
+            self._session.save_json(self._recovery_path, make_backup=False)
+            if hasattr(self, "action_restore_recovery"):
+                self.action_restore_recovery.setEnabled(True)
+        except (OSError, TypeError, ValueError) as exc:
+            self.status_bar.showMessage(f"Autosave unavailable: {exc}")
+
+    def _on_restore_recovery(self):
+        """Restore the last autosaved settings and source file when available."""
+        if not self._recovery_path.exists():
+            self.action_restore_recovery.setEnabled(False)
+            return
+        try:
+            self._session.load_json(self._recovery_path)
+            self._apply_session()
+            filepath = self._session.get_session().get("data", {}).get("filepath")
+            if filepath and Path(filepath).exists():
+                self._load_data(Path(filepath), offer_fcs_conversion=False)
+            self.status_bar.showMessage("Last autosaved session restored.")
+        except (OSError, TypeError, ValueError) as exc:
+            QMessageBox.warning(
+                self,
+                "Recovery Failed",
+                f"The recovery snapshot could not be restored:\n{exc}",
+            )
 
     def _setup_docks(self):
         """Create dockable panels."""
@@ -288,18 +411,12 @@ class MainWindow(QMainWindow):
         # Channel scale group (analysis-only, no hardware control)
         gains_group = QGroupBox("Channel Scale (Analysis Only)")
         gains_layout = QFormLayout()
+        self.gains_layout = gains_layout
+        self.gains_group = gains_group
         self.gain_spinboxes = {}
-        for i in range(3):
-            spin = QDoubleSpinBox()
-            spin.setRange(0.10, 5.00)
-            spin.setValue(1.00)
-            spin.setSingleStep(0.05)
-            spin.setDecimals(3)
-            spin.valueChanged.connect(self._on_gain_changed)
-            self.gain_spinboxes[i] = spin
-            gains_layout.addRow(f"PMT-{i+1}:", spin)
         gains_group.setLayout(gains_layout)
         layout.addWidget(gains_group)
+        self._rebuild_gain_controls(self._n_channels)
 
         # Thresholds group
         thresh_group = QGroupBox("Thresholds")
@@ -328,6 +445,30 @@ class MainWindow(QMainWindow):
         thresh_group.setLayout(thresh_layout)
         layout.addWidget(thresh_group)
 
+        # Detector configuration
+        detector_group = QGroupBox("Detector Configuration")
+        detector_layout = QFormLayout()
+        self.detector_preset_combo = QComboBox()
+        for preset in DetectorPreset:
+            self.detector_preset_combo.addItem(preset.value.title(), preset.value)
+        self.detector_preset_combo.setCurrentIndex(
+            self.detector_preset_combo.findData(self._detector_preset)
+        )
+        self.detector_preset_combo.currentIndexChanged.connect(
+            self._on_detector_settings_changed
+        )
+        detector_layout.addRow("Preset:", self.detector_preset_combo)
+
+        self.rel_height_spin = QDoubleSpinBox()
+        self.rel_height_spin.setRange(0.01, 0.99)
+        self.rel_height_spin.setDecimals(3)
+        self.rel_height_spin.setSingleStep(0.05)
+        self.rel_height_spin.setValue(0.5)
+        self.rel_height_spin.valueChanged.connect(self._on_detector_settings_changed)
+        detector_layout.addRow("Width Rel. Height:", self.rel_height_spin)
+        detector_group.setLayout(detector_layout)
+        layout.addWidget(detector_group)
+
         # Min spacing
         spacing_group = QGroupBox("Peak Spacing")
         spacing_layout = QFormLayout()
@@ -347,8 +488,8 @@ class MainWindow(QMainWindow):
         selector_group = QGroupBox("Primary PMT")
         selector_layout = QHBoxLayout()
         self.pmt_selector = QSpinBox()
-        self.pmt_selector.setRange(1, 3)
-        self.pmt_selector.setValue(2)
+        self.pmt_selector.setRange(1, self._n_channels)
+        self.pmt_selector.setValue(min(2, self._n_channels))
         self.pmt_selector.valueChanged.connect(self._on_primary_pmt_changed)
         selector_layout.addWidget(self.pmt_selector)
         selector_group.setLayout(selector_layout)
@@ -397,60 +538,15 @@ class MainWindow(QMainWindow):
         # Channel display controls
         display_group = QGroupBox("Timeline Channel Display")
         display_layout = QFormLayout()
+        self.display_layout = display_layout
+        self.display_group = display_group
         self.channel_visible_checks = {}
         self.channel_order_spins = {}
         self.channel_opacity_spins = {}
         self.channel_color_buttons = {}
-        for ch_idx in range(3):
-            row_widget = QWidget()
-            row_layout = QHBoxLayout(row_widget)
-            row_layout.setContentsMargins(0, 0, 0, 0)
-
-            visible = QCheckBox("On")
-            visible.setChecked(True)
-            visible.stateChanged.connect(
-                lambda _state, idx=ch_idx: self._on_channel_display_changed(idx)
-            )
-            row_layout.addWidget(visible)
-
-            order = QSpinBox()
-            order.setRange(1, 3)
-            order.setValue(ch_idx + 1)
-            order.setFixedWidth(50)
-            order.valueChanged.connect(
-                lambda _value, idx=ch_idx: self._on_channel_display_changed(idx)
-            )
-            row_layout.addWidget(order)
-
-            opacity = QDoubleSpinBox()
-            opacity.setRange(0.05, 1.0)
-            opacity.setDecimals(2)
-            opacity.setSingleStep(0.05)
-            opacity.setValue(1.0)
-            opacity.setFixedWidth(70)
-            opacity.valueChanged.connect(
-                lambda _value, idx=ch_idx: self._on_channel_display_changed(idx)
-            )
-            row_layout.addWidget(opacity)
-
-            color_btn = QPushButton("Color")
-            color_btn.setFixedWidth(56)
-            color_btn.clicked.connect(
-                lambda _checked=False, idx=ch_idx: self._on_pick_channel_color(idx)
-            )
-            row_layout.addWidget(color_btn)
-            row_layout.addStretch()
-
-            display_layout.addRow(f"PMT-{ch_idx+1}:", row_widget)
-
-            self.channel_visible_checks[ch_idx] = visible
-            self.channel_order_spins[ch_idx] = order
-            self.channel_opacity_spins[ch_idx] = opacity
-            self.channel_color_buttons[ch_idx] = color_btn
-            self._refresh_channel_color_button(ch_idx)
-
         display_group.setLayout(display_layout)
         layout.addWidget(display_group)
+        self._rebuild_channel_display_controls(self._n_channels)
 
         # Time-gating controls
         time_gate_group = QGroupBox("Time Gating (Inclusive)")
@@ -486,9 +582,117 @@ class MainWindow(QMainWindow):
         self.run_button.clicked.connect(self._on_run_analysis)
         layout.addWidget(self.run_button)
 
+        self.cancel_analysis_button = QPushButton("Cancel Analysis")
+        self.cancel_analysis_button.clicked.connect(self._on_cancel_analysis)
+        self.cancel_analysis_button.setEnabled(False)
+        layout.addWidget(self.cancel_analysis_button)
+
         layout.addStretch()
         dock.setWidget(widget)
         self.addDockWidget(Qt.LeftDockWidgetArea, dock)
+
+    @staticmethod
+    def _clear_layout(layout):
+        """Remove and schedule deletion of all widgets in a layout."""
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+    def _ensure_channel_defaults(self, n_channels: int):
+        """Add display/gain defaults for newly encountered channel indices."""
+        for ch_idx in range(n_channels):
+            if ch_idx not in self._channel_display:
+                color = CHANNEL_COLORS[ch_idx % len(CHANNEL_COLORS)]
+                self._channel_display[ch_idx] = {
+                    "visible": True,
+                    "order": ch_idx + 1,
+                    "color": color,
+                    "opacity": 1.0,
+                }
+
+    def _rebuild_gain_controls(self, n_channels: int):
+        """Create one gain control per loaded channel."""
+        self._clear_layout(self.gains_layout)
+        self.gain_spinboxes = {}
+        for ch_idx in range(n_channels):
+            spin = QDoubleSpinBox()
+            spin.setRange(0.10, 5.00)
+            spin.setValue(1.00)
+            spin.setSingleStep(0.05)
+            spin.setDecimals(3)
+            spin.valueChanged.connect(self._on_gain_changed)
+            self.gain_spinboxes[ch_idx] = spin
+            self.gains_layout.addRow(f"PMT-{ch_idx + 1}:", spin)
+
+    def _rebuild_channel_display_controls(self, n_channels: int):
+        """Create visibility/order/color controls for each loaded channel."""
+        self._ensure_channel_defaults(n_channels)
+        self._clear_layout(self.display_layout)
+        self.channel_visible_checks = {}
+        self.channel_order_spins = {}
+        self.channel_opacity_spins = {}
+        self.channel_color_buttons = {}
+        for ch_idx in range(n_channels):
+            row_widget = QWidget()
+            row_layout = QHBoxLayout(row_widget)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+
+            config = self._channel_display[ch_idx]
+            visible = QCheckBox("On")
+            visible.setChecked(bool(config["visible"]))
+            visible.stateChanged.connect(
+                lambda _state, idx=ch_idx: self._on_channel_display_changed(idx)
+            )
+            row_layout.addWidget(visible)
+
+            order = QSpinBox()
+            order.setRange(1, max(1, n_channels))
+            order.setValue(int(config["order"]))
+            order.setFixedWidth(50)
+            order.valueChanged.connect(
+                lambda _value, idx=ch_idx: self._on_channel_display_changed(idx)
+            )
+            row_layout.addWidget(order)
+
+            opacity = QDoubleSpinBox()
+            opacity.setRange(0.05, 1.0)
+            opacity.setDecimals(2)
+            opacity.setSingleStep(0.05)
+            opacity.setValue(float(config["opacity"]))
+            opacity.setFixedWidth(70)
+            opacity.valueChanged.connect(
+                lambda _value, idx=ch_idx: self._on_channel_display_changed(idx)
+            )
+            row_layout.addWidget(opacity)
+
+            color_btn = QPushButton("Color")
+            color_btn.setFixedWidth(56)
+            color_btn.clicked.connect(
+                lambda _checked=False, idx=ch_idx: self._on_pick_channel_color(idx)
+            )
+            row_layout.addWidget(color_btn)
+            row_layout.addStretch()
+
+            self.display_layout.addRow(f"PMT-{ch_idx + 1}:", row_widget)
+            self.channel_visible_checks[ch_idx] = visible
+            self.channel_order_spins[ch_idx] = order
+            self.channel_opacity_spins[ch_idx] = opacity
+            self.channel_color_buttons[ch_idx] = color_btn
+            self._refresh_channel_color_button(ch_idx)
+
+    def _configure_channel_count(self, n_channels: int):
+        """Resize channel-aware controls and inspector views for loaded data."""
+        n_channels = max(1, int(n_channels))
+        self._n_channels = n_channels
+        self._ensure_channel_defaults(n_channels)
+        self._rebuild_gain_controls(n_channels)
+        self._rebuild_channel_display_controls(n_channels)
+        self.pmt_selector.setRange(1, n_channels)
+        self.pmt_selector.setValue(min(self.pmt_selector.value(), n_channels))
+        self._rebuild_overview_labels(n_channels)
+        self._rebuild_scatter_panels(n_channels)
 
     def _create_scatter_docks(self):
         """Create scatter plot docks on the right side."""
@@ -508,12 +712,14 @@ class MainWindow(QMainWindow):
         overview_layout.addWidget(overview_intro)
 
         self.overview_summary_label = QLabel("No analysis yet.")
+        self.overview_summary_label.setWordWrap(True)
         overview_layout.addWidget(self.overview_summary_label)
+        self.qc_summary_label = QLabel("Data QC: no file loaded.")
+        self.qc_summary_label.setWordWrap(True)
+        overview_layout.addWidget(self.qc_summary_label)
+        self.overview_layout = overview_layout
         self.overview_labels = []
-        for ch_idx in range(3):
-            label = QLabel(f"{CHANNEL_NAMES[ch_idx]}: Detected 0, Selected 0")
-            self.overview_labels.append(label)
-            overview_layout.addWidget(label)
+        self._rebuild_overview_labels(self._n_channels)
         overview_layout.addStretch()
 
         gating_tab = QWidget()
@@ -530,20 +736,11 @@ class MainWindow(QMainWindow):
         # Primary gating scatter plots
         primary_group = QGroupBox("Primary Gating (Amplitude vs Width)")
         primary_layout = QVBoxLayout()
+        self.primary_layout = primary_layout
+        self.primary_group = primary_group
 
         self.scatter_panels = []
-        for i in range(3):
-            panel = ScatterPlotPanel(
-                title=f"{CHANNEL_NAMES[i]}",
-                x_label="Width (ms)",
-                y_label="Amplitude (V)",
-                color=CHANNEL_COLORS[i],
-            )
-            panel.setMinimumHeight(220)
-            panel.gate_changed.connect(self._on_primary_gate_changed)
-            self.scatter_panels.append(panel)
-            primary_layout.addWidget(panel)
-            panel.update_plot(np.array([]), np.array([]))
+        self._rebuild_scatter_panels(self._n_channels)
 
         primary_group.setLayout(primary_layout)
         gating_layout.addWidget(primary_group)
@@ -584,9 +781,39 @@ class MainWindow(QMainWindow):
 
         peak_table_tab = QWidget()
         peak_table_layout = QVBoxLayout(peak_table_tab)
-        peak_table_layout.addWidget(
-            QLabel("Peak table baseline: sortable and filterable table planned.")
+        self.peak_table_summary_label = QLabel("No peaks available.")
+        self.peak_table_summary_label.setWordWrap(True)
+        peak_table_layout.addWidget(self.peak_table_summary_label)
+        self.peak_table = QTableWidget(0, 10)
+        self.peak_table.setHorizontalHeaderLabels(
+            [
+                "Channel",
+                "Peak #",
+                "Time (ms)",
+                "Height (V)",
+                "Width (ms)",
+                "Area (V·ms)",
+                "Prominence (V)",
+                "Start",
+                "End",
+                "Selected",
+            ]
         )
+        self.peak_table.setSortingEnabled(True)
+        self.peak_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.peak_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.peak_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.peak_table.horizontalHeader().setStretchLastSection(True)
+        self.peak_table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeToContents
+        )
+        self.peak_table.itemSelectionChanged.connect(
+            self._on_peak_table_selection_changed
+        )
+        peak_table_layout.addWidget(self.peak_table, 1)
+        self.peak_detail_label = QLabel("Select a peak to inspect it on the timeline.")
+        self.peak_detail_label.setWordWrap(True)
+        peak_table_layout.addWidget(self.peak_detail_label)
         peak_table_layout.addStretch()
 
         performance_tab = QWidget()
@@ -606,6 +833,52 @@ class MainWindow(QMainWindow):
         scroll.setWidget(inspector_tabs)
         right_dock.setWidget(scroll)
         self.addDockWidget(Qt.RightDockWidgetArea, right_dock)
+
+    def _channel_label(self, ch_idx: int) -> str:
+        """Return a stable display name for any channel count."""
+        return (
+            CHANNEL_NAMES[ch_idx] if ch_idx < len(CHANNEL_NAMES) else f"CH-{ch_idx + 1}"
+        )
+
+    def _rebuild_overview_labels(self, n_channels: int):
+        """Resize channel summary labels to match the loaded trace."""
+        if not hasattr(self, "overview_layout"):
+            return
+        for label in getattr(self, "overview_labels", []):
+            self.overview_layout.removeWidget(label)
+            label.deleteLater()
+        self.overview_labels = []
+        for ch_idx in range(n_channels):
+            label = QLabel(f"{self._channel_label(ch_idx)}: Detected 0, Selected 0")
+            self.overview_labels.append(label)
+            self.overview_layout.insertWidget(self.overview_layout.count() - 1, label)
+
+    def _new_scatter_panel(self, ch_idx: int) -> ScatterPlotPanel:
+        """Create one primary scatter panel for a channel."""
+        panel = ScatterPlotPanel(
+            title=self._channel_label(ch_idx),
+            x_label="Width (ms)",
+            y_label="Amplitude (V)",
+            color=CHANNEL_COLORS[ch_idx % len(CHANNEL_COLORS)],
+        )
+        panel.setMinimumHeight(220)
+        panel.gate_changed.connect(self._on_primary_gate_changed)
+        panel.update_plot(np.array([]), np.array([]))
+        return panel
+
+    def _rebuild_scatter_panels(self, n_channels: int):
+        """Resize primary scatter panels to match the loaded channel count."""
+        if not hasattr(self, "primary_layout"):
+            return
+        while len(self.scatter_panels) > n_channels:
+            panel = self.scatter_panels.pop()
+            self.primary_layout.removeWidget(panel)
+            panel.deleteLater()
+        while len(self.scatter_panels) < n_channels:
+            ch_idx = len(self.scatter_panels)
+            panel = self._new_scatter_panel(ch_idx)
+            self.scatter_panels.append(panel)
+            self.primary_layout.addWidget(panel)
 
     def _create_export_dock(self):
         """Create export panel dock at bottom."""
@@ -630,6 +903,10 @@ class MainWindow(QMainWindow):
         self.btn_export_excel = QPushButton("Export Peaks (Excel)")
         self.btn_export_excel.clicked.connect(self._on_export_excel)
         layout.addWidget(self.btn_export_excel)
+
+        self.btn_export_fcs = QPushButton("Export Raw Data (FCS)")
+        self.btn_export_fcs.clicked.connect(self._on_export_fcs)
+        layout.addWidget(self.btn_export_fcs)
 
         self.btn_export_figures = QPushButton("Export Figures")
         self.btn_export_figures.clicked.connect(self._on_export_figures)
@@ -656,13 +933,16 @@ class MainWindow(QMainWindow):
             filepath = Path(file_dialog.selectedFiles()[0])
             self._load_data(filepath)
 
-    def _load_data(self, filepath: Path):
+    def _load_data(self, filepath: Path, offer_fcs_conversion: bool = True):
         """Load data file and update UI."""
         self.status_bar.showMessage(f"Loading {filepath.name}...")
         try:
             self._raw_data, self._fs = load_trace(filepath, self._fs, return_fs=True)
             self._data_filepath = str(filepath)
+            self._configure_channel_count(self._raw_data.shape[0])
             self._apply_channel_scales()
+            self._data_qc = summarize_trace(self._data, self._fs)
+            self._update_qc_label()
             self._peak_results = []
             self._masks = []
             self._set_time_gating_enabled(False)
@@ -677,6 +957,9 @@ class MainWindow(QMainWindow):
                 f"{self._data.shape[0]} channels, fs={self._fs:.0f} Hz). "
                 "Press Run Analysis."
             )
+            if offer_fcs_conversion:
+                self._maybe_offer_fcs_conversion(filepath)
+            self._schedule_recovery_save()
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to load file:\n{str(e)}")
             self.status_bar.showMessage(f"Error loading file: {str(e)}")
@@ -716,6 +999,29 @@ class MainWindow(QMainWindow):
             np.array([]), float(self.min_spacing_spin.value())
         )
         self._update_overview_labels(summary=None, timings=None)
+        self._refresh_peak_table()
+
+    def _update_qc_label(self):
+        """Render load-time quality diagnostics in the Overview tab."""
+        if not self._data_qc:
+            self.qc_summary_label.setText("Data QC: no file loaded.")
+            return
+        qc = self._data_qc
+        finite_pct = float(qc.get("finite_fraction", 0.0)) * 100.0
+        duration_ms = float(qc.get("duration_s", 0.0)) * 1000.0
+        warnings = list(qc.get("warnings", []))
+        text = (
+            f"Data QC: {int(qc['n_channels'])} channels × "
+            f"{int(qc['n_samples']):,} samples; duration {duration_ms:.3f} ms; "
+            f"finite values {finite_pct:.2f}%"
+        )
+        if warnings:
+            text += "\nWarnings: " + "; ".join(str(warning) for warning in warnings)
+            self.qc_summary_label.setStyleSheet("color: #ffcc66;")
+        else:
+            text += "\nWarnings: none"
+            self.qc_summary_label.setStyleSheet("")
+        self.qc_summary_label.setText(text)
 
     def _on_run_analysis(self):
         """Run peak detection analysis."""
@@ -724,16 +1030,28 @@ class MainWindow(QMainWindow):
             return
         if self._analysis_thread and self._analysis_thread.isRunning():
             return
+        if self._data_qc.get("nonfinite_count", 0):
+            QMessageBox.warning(
+                self,
+                "Data Quality Warning",
+                "Analysis needs finite numeric samples. Repair the non-finite "
+                "values in the source file and load it again.",
+            )
+            return
 
         self.status_bar.showMessage("Running analysis...")
-        self.run_button.setEnabled(False)
-        self.action_run_analysis.setEnabled(False)
+        self._set_analysis_controls(running=True)
 
         thresh_up = float(self.thresh_up_spin.value())
         thresh_low = float(self.thresh_low_spin.value())
         min_spacing = float(self.min_spacing_spin.value())
         self._session.set_min_spacing(min_spacing)
-        self._session.set_detector(self._detector_preset, {})
+        self._detector_rel_height = float(self.rel_height_spin.value())
+        self._session.set_detector(
+            self._detector_preset,
+            {"rel_height": self._detector_rel_height},
+        )
+        self._schedule_recovery_save()
 
         # Run in background thread
         self._analysis_thread = AnalysisWorker(
@@ -743,12 +1061,29 @@ class MainWindow(QMainWindow):
             thresh_low,
             min_spacing,
             detector_preset=self._detector_preset,
+            rel_height=self._detector_rel_height,
         )
         self._analysis_thread.progress.connect(self._on_analysis_progress)
         self._analysis_thread.stage.connect(self._on_analysis_stage)
         self._analysis_thread.finished.connect(self._on_analysis_finished)
         self._analysis_thread.error.connect(self._on_analysis_error)
+        self._analysis_thread.cancelled.connect(self._on_analysis_cancelled)
         self._analysis_thread.start()
+
+    def _set_analysis_controls(self, running: bool):
+        """Keep run/cancel actions synchronized with worker state."""
+        self.run_button.setEnabled(not running)
+        self.action_run_analysis.setEnabled(not running)
+        self.cancel_analysis_button.setEnabled(running)
+
+    def _on_cancel_analysis(self):
+        """Request cooperative cancellation of the active analysis."""
+        if self._analysis_thread and self._analysis_thread.isRunning():
+            self._analysis_thread.request_cancel()
+            self.cancel_analysis_button.setEnabled(False)
+            self.status_bar.showMessage(
+                "Cancelling analysis after the active channel..."
+            )
 
     def _on_analysis_progress(self, pct: int):
         """Update progress during analysis."""
@@ -772,8 +1107,7 @@ class MainWindow(QMainWindow):
         self._peak_results = [
             self._normalize_channel_result(ch_result) for ch_result in channel_results
         ]
-        self.run_button.setEnabled(True)
-        self.action_run_analysis.setEnabled(True)
+        self._set_analysis_controls(running=False)
 
         # Mark peaks on timeline
         self.timeline.mark_peaks(self._peak_results)
@@ -827,10 +1161,161 @@ class MainWindow(QMainWindow):
             "area": area_vms.astype(np.float32, copy=False),
         }
 
+    @staticmethod
+    def _table_value(array: np.ndarray, index: int, default: float = 0.0) -> float:
+        """Read an aligned peak feature without making the table fragile."""
+        if index < 0 or index >= len(array):
+            return float(default)
+        return float(array[index])
+
+    def _refresh_peak_table(self):
+        """Populate the sortable peak table and preserve linked row metadata."""
+        if not hasattr(self, "peak_table"):
+            return
+        table = self.peak_table
+        table.setSortingEnabled(False)
+        table.blockSignals(True)
+        table.clearContents()
+
+        total_peaks = sum(
+            len(result.get("peak_idx", [])) for result in self._peak_results
+        )
+        total_selected = sum(
+            int(np.sum(mask)) for mask in self._masks if mask is not None
+        )
+        table.setRowCount(total_peaks)
+        if not self._peak_results:
+            self.peak_table_summary_label.setText("No peaks available.")
+            self.peak_detail_label.setText(
+                "Select a peak to inspect it on the timeline."
+            )
+            table.blockSignals(False)
+            table.setSortingEnabled(True)
+            self.timeline.clear_peak_focus()
+            for panel in self.scatter_panels:
+                panel.highlight_point(None)
+            self.area_scatter.highlight_point(None)
+            return
+
+        row = 0
+        for channel_index, result in enumerate(self._peak_results):
+            peak_indices = np.asarray(result.get("peak_idx", []), dtype=np.int64)
+            heights = np.asarray(result.get("height_V", []), dtype=np.float64)
+            widths = np.asarray(result.get("width_ms", []), dtype=np.float64)
+            areas = np.asarray(result.get("area_Vms", []), dtype=np.float64)
+            prominences = np.asarray(result.get("prominence_V", []), dtype=np.float64)
+            starts = np.asarray(result.get("start_idx", []), dtype=np.int64)
+            ends = np.asarray(result.get("end_idx", []), dtype=np.int64)
+            mask = (
+                self._masks[channel_index]
+                if channel_index < len(self._masks)
+                else np.zeros(peak_indices.size, dtype=bool)
+            )
+            for peak_position, sample_index in enumerate(peak_indices):
+                selected = bool(peak_position < len(mask) and mask[peak_position])
+                time_ms = float(sample_index) / float(self._fs) * 1000.0
+                values = [
+                    (
+                        (
+                            CHANNEL_NAMES[channel_index]
+                            if channel_index < len(CHANNEL_NAMES)
+                            else f"CH-{channel_index + 1}"
+                        ),
+                        channel_index,
+                    ),
+                    (str(peak_position + 1), peak_position + 1),
+                    (f"{time_ms:.6g}", time_ms),
+                    (
+                        f"{self._table_value(heights, peak_position):.6g}",
+                        self._table_value(heights, peak_position),
+                    ),
+                    (
+                        f"{self._table_value(widths, peak_position):.6g}",
+                        self._table_value(widths, peak_position),
+                    ),
+                    (
+                        f"{self._table_value(areas, peak_position):.6g}",
+                        self._table_value(areas, peak_position),
+                    ),
+                    (
+                        f"{self._table_value(prominences, peak_position):.6g}",
+                        self._table_value(prominences, peak_position),
+                    ),
+                    (
+                        str(self._table_value(starts, peak_position)),
+                        self._table_value(starts, peak_position),
+                    ),
+                    (
+                        str(self._table_value(ends, peak_position)),
+                        self._table_value(ends, peak_position),
+                    ),
+                    ("Yes" if selected else "No", int(selected)),
+                ]
+                for column, (text, sort_value) in enumerate(values):
+                    item = _SortableTableItem(text, sort_value)
+                    if column == 0:
+                        item.setData(Qt.UserRole, (channel_index, peak_position))
+                    table.setItem(row, column, item)
+                row += 1
+
+        table.blockSignals(False)
+        table.setSortingEnabled(True)
+        self.peak_table_summary_label.setText(
+            f"{total_peaks:,} detected peaks | {total_selected:,} currently selected. "
+            "Click a row to focus the timeline and scatter plot."
+        )
+
+    def _on_peak_table_selection_changed(self):
+        """Link a selected table row to the timeline and scatter views."""
+        selected_items = self.peak_table.selectedItems()
+        if not selected_items:
+            self.timeline.clear_peak_focus()
+            for panel in self.scatter_panels:
+                panel.highlight_point(None)
+            self.area_scatter.highlight_point(None)
+            self.peak_detail_label.setText(
+                "Select a peak to inspect it on the timeline."
+            )
+            return
+
+        metadata = selected_items[0].data(Qt.UserRole)
+        if not isinstance(metadata, (tuple, list)) or len(metadata) != 2:
+            return
+        channel_index, peak_position = (int(metadata[0]), int(metadata[1]))
+        if channel_index >= len(self._peak_results):
+            return
+        result = self._peak_results[channel_index]
+        peak_indices = np.asarray(result.get("peak_idx", []), dtype=np.int64)
+        if peak_position < 0 or peak_position >= peak_indices.size:
+            return
+
+        self.timeline.focus_peak(channel_index, peak_position)
+        for panel in self.scatter_panels:
+            panel.highlight_point(None)
+        if channel_index < len(self.scatter_panels):
+            self.scatter_panels[channel_index].highlight_point(peak_position)
+        area_offset = sum(
+            len(self._peak_results[index].get("peak_idx", []))
+            for index in range(channel_index)
+        )
+        self.area_scatter.highlight_point(area_offset + peak_position)
+
+        time_ms = float(peak_indices[peak_position]) / float(self._fs) * 1000.0
+        height = self._table_value(
+            np.asarray(result.get("height_V", [])), peak_position
+        )
+        width = self._table_value(np.asarray(result.get("width_ms", [])), peak_position)
+        area = self._table_value(np.asarray(result.get("area_Vms", [])), peak_position)
+        self.peak_detail_label.setText(
+            f"Focused {CHANNEL_NAMES[channel_index] if channel_index < len(CHANNEL_NAMES) else f'CH-{channel_index + 1}'} "
+            f"peak {peak_position + 1}: {time_ms:.6g} ms, "
+            f"height {height:.6g} V, width {width:.6g} ms, area {area:.6g} V·ms."
+        )
+
     def _update_overview_labels(self, summary: Optional[dict], timings: Optional[dict]):
         """Update overview/performance summaries after analysis."""
         total_detected = 0
-        for ch_idx in range(3):
+        for ch_idx, label in enumerate(self.overview_labels):
             detected = 0
             selected = 0
             median_height_text = "n/a"
@@ -845,8 +1330,8 @@ class MainWindow(QMainWindow):
                 )
                 if heights.size > 0:
                     median_height_text = f"{float(np.median(heights)):.3f} V"
-            self.overview_labels[ch_idx].setText(
-                f"{CHANNEL_NAMES[ch_idx]}: Detected {detected}, Selected {selected}, "
+            label.setText(
+                f"{self._channel_label(ch_idx)}: Detected {detected}, Selected {selected}, "
                 f"Median Height {median_height_text}"
             )
 
@@ -864,16 +1349,23 @@ class MainWindow(QMainWindow):
 
     def _on_analysis_error(self, msg: str):
         """Handle analysis error."""
-        self.run_button.setEnabled(True)
-        self.action_run_analysis.setEnabled(True)
+        self._set_analysis_controls(running=False)
         QMessageBox.critical(self, "Analysis Error", f"Failed to analyze data:\n{msg}")
         self.status_bar.showMessage(f"Analysis error: {msg}")
+
+    def _on_analysis_cancelled(self):
+        """Restore controls after a cooperative cancellation."""
+        self._set_analysis_controls(running=False)
+        self.status_bar.showMessage(
+            "Analysis cancelled. Existing results were kept unchanged."
+        )
 
     def _on_threshold_changed(self, thresh_up: float, thresh_low: float):
         """Handle threshold cursor drag on timeline."""
         self.thresh_up_spin.setValue(thresh_up)
         self.thresh_low_spin.setValue(thresh_low)
         self._session.set_thresholds(thresh_up, thresh_low)
+        self._schedule_recovery_save()
 
     def _on_threshold_spin_changed(self):
         """Handle threshold spinbox change."""
@@ -881,6 +1373,7 @@ class MainWindow(QMainWindow):
         t_low = float(self.thresh_low_spin.value())
         self.timeline.set_thresholds(t_up, t_low)
         self._session.set_thresholds(t_up, t_low)
+        self._schedule_recovery_save()
 
     def _on_auto_thresholds(self):
         """Auto-derive thresholds from selected primary PMT statistics."""
@@ -889,7 +1382,11 @@ class MainWindow(QMainWindow):
         ch_idx = int(self.pmt_selector.value()) - 1
         ch_idx = max(0, min(ch_idx, self._data.shape[0] - 1))
         signal = self._data[ch_idx].astype(np.float64)
+        signal = signal[np.isfinite(signal)]
         if signal.size == 0:
+            self.status_bar.showMessage(
+                f"PMT-{ch_idx+1} has no finite values for auto-thresholds."
+            )
             return
         t_up = float(np.percentile(signal, 95.0))
         t_low = float(np.percentile(signal, 85.0))
@@ -901,6 +1398,23 @@ class MainWindow(QMainWindow):
             f"Auto thresholds from PMT-{ch_idx+1}: up={t_up:.4f}, low={t_low:.4f}"
         )
 
+    def _on_detector_settings_changed(self, _value=None):
+        """Persist detector choices immediately so runs are reproducible."""
+        if not hasattr(self, "detector_preset_combo"):
+            return
+        preset = self.detector_preset_combo.currentData()
+        self._detector_preset = str(preset or DetectorPreset.BALANCED.value)
+        self._detector_rel_height = float(self.rel_height_spin.value())
+        self._session.set_detector(
+            self._detector_preset,
+            {"rel_height": self._detector_rel_height},
+        )
+        self._schedule_recovery_save()
+        if self._data is not None:
+            self.status_bar.showMessage(
+                "Detector settings changed. Run analysis again."
+            )
+
     def _on_gain_changed(self, _value: float):
         """Reapply analysis scaling when per-channel scale changes."""
         if self._raw_data is None:
@@ -911,6 +1425,7 @@ class MainWindow(QMainWindow):
         self._masks = []
         self._clear_analysis_panels()
         self.status_bar.showMessage("Channel scales updated. Run analysis again.")
+        self._schedule_recovery_save()
 
     def _on_apply_y_range(self):
         """Apply manual Y-axis range."""
@@ -939,7 +1454,7 @@ class MainWindow(QMainWindow):
 
     def _sync_channel_display_from_controls(self):
         """Read channel display settings from UI controls."""
-        for ch_idx in range(3):
+        for ch_idx in self.channel_visible_checks:
             self._channel_display[ch_idx] = {
                 "visible": bool(self.channel_visible_checks[ch_idx].isChecked()),
                 "order": int(self.channel_order_spins[ch_idx].value()),
@@ -955,6 +1470,7 @@ class MainWindow(QMainWindow):
             self._refresh_timeline()
             if self._peak_results:
                 self.timeline.mark_peaks(self._peak_results)
+        self._schedule_recovery_save()
 
     def _on_pick_channel_color(self, ch_idx: int):
         """Pick a custom color for a timeline channel."""
@@ -977,6 +1493,7 @@ class MainWindow(QMainWindow):
         self.timeline.set_time_scale(self._time_scale)
         if self._peak_results:
             self._update_gating()
+        self._schedule_recovery_save()
 
     def _set_time_gating_enabled(self, enabled: bool):
         """Set time-gating mode and sync UI/session state."""
@@ -988,6 +1505,7 @@ class MainWindow(QMainWindow):
             f"Time Gating: {'ON' if self._time_gating_enabled else 'OFF'}"
         )
         self._session.set_time_gates(self._time_gating_enabled, self._time_gates)
+        self._schedule_recovery_save()
 
     def _on_time_gating_toggle(self, checked: bool):
         """Enable or disable time-gate filtering."""
@@ -1017,6 +1535,7 @@ class MainWindow(QMainWindow):
         self._time_gates = ranges
         self.time_gate_count_label.setText(f"Gates: {len(self._time_gates)}")
         self._session.set_time_gates(self._time_gating_enabled, self._time_gates)
+        self._schedule_recovery_save()
         if self._peak_results:
             self._update_gating()
 
@@ -1026,10 +1545,12 @@ class MainWindow(QMainWindow):
         self.secondary_toggle.setText(f"Secondary Gating: {'ON' if checked else 'OFF'}")
         self.secondary_group.setVisible(checked)
         self._update_gating()
+        self._schedule_recovery_save()
 
     def _on_min_spacing_changed(self, value: float):
         """Handle spacing spinbox changes."""
         self._session.set_min_spacing(float(value))
+        self._schedule_recovery_save()
         if self._peak_results:
             self._update_spacing_histogram()
 
@@ -1147,9 +1668,11 @@ class MainWindow(QMainWindow):
         self._update_overview_labels(
             summary=self._analysis_summary, timings=self._analysis_timings
         )
+        self._refresh_peak_table()
 
         self._session.set_primary_gates(amp_min, amp_max, width_min, width_max)
         self._session.set_secondary_gates(self._secondary_enabled, area_min, area_max)
+        self._schedule_recovery_save()
 
     def _update_spacing_histogram(self):
         """Update peak spacing histogram."""
@@ -1182,8 +1705,14 @@ class MainWindow(QMainWindow):
 
         if file_dialog.exec():
             filepath = Path(file_dialog.selectedFiles()[0])
-            self._session.save(filepath)
-            self.status_bar.showMessage(f"Session saved: {filepath.name}")
+            try:
+                self._session.save(filepath)
+            except (OSError, TypeError, ValueError) as exc:
+                QMessageBox.critical(
+                    self, "Session Save Failed", f"Could not save session:\n{exc}"
+                )
+            else:
+                self.status_bar.showMessage(f"Session saved: {filepath.name}")
 
     def _on_load_session(self):
         """Load a session file."""
@@ -1217,6 +1746,22 @@ class MainWindow(QMainWindow):
         if preset not in {p.value for p in DetectorPreset}:
             preset = DetectorPreset.BALANCED.value
         self._detector_preset = preset
+        advanced = detector_cfg.get("advanced", {})
+        if not isinstance(advanced, dict):
+            advanced = {}
+        try:
+            rel_height = float(advanced.get("rel_height", 0.5))
+        except (TypeError, ValueError):
+            rel_height = 0.5
+        self._detector_rel_height = min(0.99, max(0.01, rel_height))
+        self.detector_preset_combo.blockSignals(True)
+        self.detector_preset_combo.setCurrentIndex(
+            self.detector_preset_combo.findData(self._detector_preset)
+        )
+        self.detector_preset_combo.blockSignals(False)
+        self.rel_height_spin.blockSignals(True)
+        self.rel_height_spin.setValue(self._detector_rel_height)
+        self.rel_height_spin.blockSignals(False)
 
         # Secondary gating
         self._secondary_enabled = sess["gating"]["secondary"]["enabled"]
@@ -1252,7 +1797,29 @@ class MainWindow(QMainWindow):
 
         # Channel display
         channel_display = sess.get("channel_display", {})
-        for ch_idx in range(3):
+        for raw_idx, raw_entry in channel_display.items():
+            try:
+                ch_idx = int(raw_idx)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(raw_entry, dict):
+                continue
+            defaults = self._channel_display.get(
+                ch_idx,
+                {
+                    "visible": True,
+                    "order": ch_idx + 1,
+                    "color": CHANNEL_COLORS[ch_idx % len(CHANNEL_COLORS)],
+                    "opacity": 1.0,
+                },
+            )
+            self._channel_display[ch_idx] = {
+                "visible": bool(raw_entry.get("visible", defaults["visible"])),
+                "order": int(raw_entry.get("order", defaults["order"])),
+                "color": str(raw_entry.get("color", defaults["color"])),
+                "opacity": float(raw_entry.get("opacity", defaults["opacity"])),
+            }
+        for ch_idx in self.channel_visible_checks:
             defaults = self._channel_display[ch_idx]
             entry = channel_display.get(str(ch_idx), channel_display.get(ch_idx, {}))
             self._channel_display[ch_idx] = {
@@ -1307,6 +1874,8 @@ class MainWindow(QMainWindow):
                     self._masks,
                     fs=self._fs,
                     time_scale=self._time_scale,
+                    detector_preset=self._detector_preset,
+                    detector_config={"rel_height": self._detector_rel_height},
                     output_path=filepath,
                 )
                 self.status_bar.showMessage(f"Exported peaks: {filepath.name}")
@@ -1334,12 +1903,104 @@ class MainWindow(QMainWindow):
                     self._masks,
                     fs=self._fs,
                     time_scale=self._time_scale,
+                    detector_preset=self._detector_preset,
+                    detector_config={"rel_height": self._detector_rel_height},
                     output_path=filepath,
                     format="excel",
                 )
                 self.status_bar.showMessage(f"Exported peaks: {filepath.name}")
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Failed to export:\n{str(e)}")
+
+    def _maybe_offer_fcs_conversion(self, source_path: Path):
+        """Offer to save an FCS copy beside newly loaded Excel data."""
+        if (
+            source_path.suffix.lower() not in {".xls", ".xlsx"}
+            or self._raw_data is None
+        ):
+            return
+
+        output_path = source_path.with_suffix(".fcs")
+        answer = QMessageBox.question(
+            self,
+            "Convert to FCS?",
+            "Also convert this Excel trace to FCS and save it beside the source file?\n"
+            f"{output_path}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if output_path.exists():
+            overwrite = QMessageBox.question(
+                self,
+                "Overwrite FCS file?",
+                f"{output_path.name} already exists. Replace it?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if overwrite != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            write_fcs(
+                self._raw_data,
+                output_path,
+                channel_names=[
+                    f"PMT-{idx + 1}" for idx in range(self._raw_data.shape[0])
+                ],
+                fs=self._fs,
+                source_name=source_path.name,
+                time_ms=self._time_axis_ms(self._raw_data.shape[1]),
+            )
+            self.status_bar.showMessage(f"FCS copy saved: {output_path.name}")
+        except (FCSWriteError, OSError, ValueError) as exc:
+            QMessageBox.warning(
+                self,
+                "FCS conversion failed",
+                f"The Excel file was loaded, but FCS conversion failed:\n{exc}",
+            )
+
+    def _on_export_fcs(self):
+        """Export the currently loaded raw trace to FCS 3.0."""
+        if self._raw_data is None:
+            QMessageBox.warning(self, "No Data", "Load a data file first.")
+            return
+
+        initial_dir = (
+            Path(self._data_filepath).parent if self._data_filepath else Path.cwd()
+        )
+        file_dialog = QFileDialog(self)
+        file_dialog.setAcceptMode(QFileDialog.AcceptSave)
+        file_dialog.setDirectory(str(initial_dir))
+        file_dialog.setNameFilter("FCS Files (*.fcs)")
+        file_dialog.setDefaultSuffix("fcs")
+
+        if file_dialog.exec():
+            filepath = Path(file_dialog.selectedFiles()[0])
+            if filepath.suffix.lower() != ".fcs":
+                filepath = filepath.with_suffix(".fcs")
+            try:
+                write_fcs(
+                    self._raw_data,
+                    filepath,
+                    channel_names=[
+                        f"PMT-{idx + 1}" for idx in range(self._raw_data.shape[0])
+                    ],
+                    fs=self._fs,
+                    source_name=(
+                        Path(self._data_filepath).name if self._data_filepath else None
+                    ),
+                    time_ms=self._time_axis_ms(self._raw_data.shape[1]),
+                )
+                self.status_bar.showMessage(f"Exported FCS: {filepath.name}")
+            except (FCSWriteError, OSError, ValueError) as exc:
+                QMessageBox.critical(
+                    self, "FCS export failed", f"Failed to export FCS:\n{exc}"
+                )
+
+    def _time_axis_ms(self, n_samples: int) -> np.ndarray:
+        """Return the analyzer's uniform source-time axis in milliseconds."""
+        return np.arange(n_samples, dtype=np.float64) / float(self._fs) * 1000.0
 
     def _on_export_figures(self):
         """Export scatter plots to PNG."""
@@ -1391,7 +2052,7 @@ class MainWindow(QMainWindow):
             else:
                 n_selected = 0
             lines.append(
-                f"{CHANNEL_NAMES[ch_idx]}: {n_peaks} peaks ({n_selected} selected)"
+                f"{self._channel_label(ch_idx)}: {n_peaks} peaks ({n_selected} selected)"
             )
 
         text = "\n".join(lines)
@@ -1413,6 +2074,11 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         """Handle window close event."""
         if self._analysis_thread and self._analysis_thread.isRunning():
-            self._analysis_thread.terminate()
+            self._analysis_thread.request_cancel()
             self._analysis_thread.wait()
+        self._recovery_timer.stop()
+        try:
+            self._recovery_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         event.accept()

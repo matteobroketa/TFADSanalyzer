@@ -61,6 +61,10 @@ class ScatterPlotPanel(QWidget):
         # Store gate rectangles
         self._gate_rect = None
         self._selected_points = None
+        self._highlight_index: Optional[int] = None
+        self._highlight_artist = None
+        self._plot_x = np.empty(0, dtype=np.float32)
+        self._plot_y = np.empty(0, dtype=np.float32)
         self._empty = True
 
     def _on_selector_changed(self, eclick, erelease):
@@ -115,6 +119,9 @@ class ScatterPlotPanel(QWidget):
             (y_min, y_max) gate limits.
         """
         self.axes.clear()
+        self._highlight_artist = None
+        self._plot_x = np.asarray(x)
+        self._plot_y = np.asarray(y)
 
         if len(x) == 0 or len(y) == 0:
             self._empty = True
@@ -146,6 +153,8 @@ class ScatterPlotPanel(QWidget):
                 edgecolors="white",
                 linewidths=0.5,
             )
+
+        self._draw_highlight()
 
         # Draw gate rectangle
         if x_gate is not None and y_gate is not None:
@@ -194,6 +203,37 @@ class ScatterPlotPanel(QWidget):
                 self._suppress_gate_signal = False
 
         self.canvas.draw()
+
+    def _draw_highlight(self):
+        """Draw the linked-inspection marker for the currently focused point."""
+        if self._highlight_index is None:
+            return
+        index = int(self._highlight_index)
+        if index < 0 or index >= self._plot_x.size or index >= self._plot_y.size:
+            return
+        self._highlight_artist = self.axes.scatter(
+            [self._plot_x[index]],
+            [self._plot_y[index]],
+            s=90,
+            facecolors="none",
+            edgecolors=COLORS["text"],
+            linewidths=1.5,
+            zorder=10,
+            label="Focused peak",
+        )
+
+    def highlight_point(self, index: int | None):
+        """Highlight one plotted point by its row index, or clear the highlight."""
+        self._highlight_index = None if index is None else int(index)
+        if self._highlight_artist is not None:
+            try:
+                self._highlight_artist.remove()
+            except (ValueError, AttributeError):
+                pass
+            self._highlight_artist = None
+        if not self._empty:
+            self._draw_highlight()
+            self.canvas.draw_idle()
 
     def export_figure(self, filepath: str, dpi: int = 300):
         """Export the figure to PNG or SVG.

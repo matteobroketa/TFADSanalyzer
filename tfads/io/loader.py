@@ -83,6 +83,9 @@ def load_trace(
     ValueError
         If the file format is not supported.
     """
+    filepath = Path(filepath)
+    if not np.isfinite(fs) or fs <= 0.0:
+        raise ValueError("fs must be a positive finite float")
     if not filepath.exists():
         raise FileNotFoundError(f"Data file not found: {filepath}")
 
@@ -90,8 +93,8 @@ def load_trace(
 
     if suffix in _CUSTOM_LOADERS:
         data, detected_fs = _CUSTOM_LOADERS[suffix](filepath, fs)
-        data = data.astype(np.float32)
-        resolved_fs = float(detected_fs) if detected_fs is not None else float(fs)
+        data = _normalize_loaded_data(data)
+        resolved_fs = _resolve_sampling_rate(detected_fs, fs)
         if return_fs:
             return data, resolved_fs
         return data
@@ -109,11 +112,30 @@ def load_trace(
     else:
         raise ValueError(f"Unsupported file format: {suffix}")
 
-    resolved_fs = float(detected_fs) if detected_fs is not None else float(fs)
+    resolved_fs = _resolve_sampling_rate(detected_fs, fs)
 
-    # Ensure float32
-    data = data.astype(np.float32)
+    data = _normalize_loaded_data(data)
 
     if return_fs:
         return data, resolved_fs
     return data
+
+
+def _normalize_loaded_data(data: np.ndarray) -> np.ndarray:
+    """Validate the loader contract and normalize data to float32."""
+    data = np.asarray(data)
+    if data.ndim != 2:
+        raise ValueError("Loaded data must be a 2D array shaped (channels, samples)")
+    if data.shape[0] == 0 or data.shape[1] == 0:
+        raise ValueError("Loaded data must contain at least one channel and sample")
+    if not np.issubdtype(data.dtype, np.number):
+        raise TypeError("Loaded data must be numeric")
+    return data.astype(np.float32, copy=False)
+
+
+def _resolve_sampling_rate(detected_fs: float | None, fallback_fs: float) -> float:
+    """Resolve and validate sampling-rate metadata from a loader."""
+    resolved_fs = float(fallback_fs if detected_fs is None else detected_fs)
+    if not np.isfinite(resolved_fs) or resolved_fs <= 0.0:
+        raise ValueError("sampling rate must be a positive finite float")
+    return resolved_fs

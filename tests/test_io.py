@@ -16,6 +16,8 @@ from tfads.io.csv_loader import (
     _derive_fs_from_time,
 )
 from tfads.io.constants import DEFAULT_FS
+from tfads.io.fcs_writer import FCSWriteError, write_fcs
+from tfads.io.diagnostics import summarize_trace
 
 
 class TestCSVLoader:
@@ -276,3 +278,57 @@ class TestLoader:
         assert data.shape == (3, 7)
         assert np.allclose(data, 2.0)
         assert resolved_fs == 123456.0
+
+
+def test_summarize_trace_reports_finite_values_and_channel_warnings():
+    """Expose actionable QC details without changing the loaded trace."""
+    data = np.array(
+        [[1.0, 1.0, 1.0], [0.0, np.nan, np.inf]],
+        dtype=np.float32,
+    )
+
+    report = summarize_trace(data, fs=1000.0)
+
+    assert report["n_channels"] == 2
+    assert report["n_samples"] == 3
+    assert report["nonfinite_count"] == 2
+    assert report["finite_fraction"] == pytest.approx(4.0 / 6.0)
+    assert report["constant_channels"] == [0, 1]
+    assert any("non-finite" in warning for warning in report["warnings"])
+    assert any("PMT-1" in warning for warning in report["warnings"])
+
+
+class TestFCSWriter:
+    """Test FCS 3.0 export for loaded traces."""
+
+    def test_write_fcs_roundtrip(self, tmp_path):
+        """Written FCS data can be read back with the project FCS parser."""
+        pytest.importorskip("fcsparser")
+        from fcsparser import parse
+
+        source = np.array([[0.1, 0.2, 0.3], [1.0, 1.5, 2.0]], dtype=np.float32)
+        output_path = write_fcs(
+            source,
+            tmp_path / "trace.fcs",
+            channel_names=["PMT-1", "PMT-2"],
+            fs=10_000_000,
+            source_name="trace.xlsx",
+            time_ms=np.array([0.0, 0.0001, 0.0002], dtype=np.float32),
+        )
+
+        metadata, frame = parse(str(output_path), reformat_meta=True)
+
+        assert output_path.exists()
+        assert frame.shape == (3, 3)
+        assert list(frame.columns) == ["Time [ms]", "PMT-1", "PMT-2"]
+        assert np.allclose(frame.iloc[:, 1:].to_numpy(), source.T)
+        assert int(metadata["$TOT"]) == 3
+        assert int(metadata["$PAR"]) == 3
+
+    @pytest.mark.parametrize(
+        "bad_data", [np.array([]), np.array([[np.nan]], dtype=np.float32)]
+    )
+    def test_write_fcs_rejects_invalid_data(self, tmp_path, bad_data):
+        """Invalid trace arrays fail before creating an output file."""
+        with pytest.raises(FCSWriteError):
+            write_fcs(bad_data, tmp_path / "invalid.fcs")

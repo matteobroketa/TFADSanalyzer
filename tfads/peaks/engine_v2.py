@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from time import perf_counter
 
 import numpy as np
@@ -10,6 +11,10 @@ from scipy.signal import find_peaks, peak_widths
 from tfads.analysis import DetectorConfig
 
 _TRAPEZOID = getattr(np, "trapezoid", np.trapz)
+
+
+class DetectionCancelled(RuntimeError):
+    """Raised when a multi-channel detection run is cancelled by its caller."""
 
 
 def _empty_peak_result_v2() -> dict[str, np.ndarray]:
@@ -39,8 +44,12 @@ def detect_peaks_channel_v2(
         raise ValueError("fs must be a positive finite float")
     config.validate()
     signal_f32 = np.asarray(signal, dtype=np.float32)
+    if signal_f32.ndim != 1:
+        raise ValueError("signal must be a one-dimensional array")
     if signal_f32.size == 0:
         return _empty_peak_result_v2()
+    if not np.all(np.isfinite(signal_f32)):
+        raise ValueError("signal must contain only finite numeric values")
 
     peak_idx, properties = find_peaks(
         signal_f32,
@@ -88,8 +97,15 @@ def detect_peaks_v2(
     data: np.ndarray,
     fs: float,
     config: DetectorConfig,
+    progress_callback: Callable[[int, int], None] | None = None,
+    cancel_callback: Callable[[], bool] | None = None,
 ) -> dict[str, object]:
-    """Run v2 peak detection per channel and return timing/QC summary payloads."""
+    """Run v2 peak detection per channel and return timing/QC summary payloads.
+
+    ``progress_callback`` receives ``(completed_channels, total_channels)`` after
+    each channel. ``cancel_callback`` is checked between channels so callers can
+    stop long-running analyses without terminating a worker thread.
+    """
     if not np.isfinite(fs) or fs <= 0.0:
         raise ValueError("fs must be a positive finite float")
     data_f32 = np.asarray(data, dtype=np.float32)
@@ -102,6 +118,8 @@ def detect_peaks_v2(
 
     t_start = perf_counter()
     for channel_index, channel_signal in enumerate(data_f32):
+        if cancel_callback is not None and cancel_callback():
+            raise DetectionCancelled("Peak detection cancelled")
         t_channel_start = perf_counter()
         channel_result = detect_peaks_channel_v2(
             signal=channel_signal,
@@ -117,6 +135,8 @@ def detect_peaks_v2(
                 "total_s": float(channel_total),
             }
         )
+        if progress_callback is not None:
+            progress_callback(channel_index + 1, data_f32.shape[0])
     total_s = perf_counter() - t_start
 
     return {

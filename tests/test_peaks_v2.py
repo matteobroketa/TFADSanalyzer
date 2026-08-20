@@ -4,7 +4,11 @@ import numpy as np
 import pytest
 
 from tfads.analysis import DetectorPreset, resolve_detector_config
-from tfads.peaks.engine_v2 import detect_peaks_channel_v2, detect_peaks_v2
+from tfads.peaks.engine_v2 import (
+    DetectionCancelled,
+    detect_peaks_channel_v2,
+    detect_peaks_v2,
+)
 from tfads.viz.timeline import _sample_visible_peaks
 
 
@@ -79,6 +83,32 @@ def test_detect_peaks_v2_reports_timing_and_qc_summary() -> None:
     assert "rejections" in result["summary"]
     assert "total" in result["summary"]["rejections"]
     assert isinstance(result["summary"]["rejections"]["total"], int)
+
+
+def test_detect_peaks_v2_supports_progress_and_cooperative_cancellation() -> None:
+    """Stop between channels while reporting completed-channel progress."""
+    config = resolve_detector_config(DetectorPreset.BALANCED)
+    data = np.zeros((3, 100), dtype=np.float32)
+    progress: list[tuple[int, int]] = []
+    cancel_checks = 0
+
+    def cancel_callback() -> bool:
+        nonlocal cancel_checks
+        cancel_checks += 1
+        return cancel_checks > 1
+
+    with pytest.raises(DetectionCancelled):
+        detect_peaks_v2(
+            data=data,
+            fs=10_000_000.0,
+            config=config,
+            progress_callback=lambda completed, total: progress.append(
+                (completed, total)
+            ),
+            cancel_callback=cancel_callback,
+        )
+
+    assert progress == [(1, 3)]
 
 
 def test_sample_visible_peaks_limits_count_and_prefers_prominence() -> None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QTimer, Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 # Color scheme matching LabVIEW
@@ -80,7 +80,7 @@ def _normalize_channel_display(
         defaults = {
             "visible": True,
             "order": idx + 1,
-            "color": CHANNEL_COLORS[idx] if idx < len(CHANNEL_COLORS) else "#ffffff",
+            "color": CHANNEL_COLORS[idx % len(CHANNEL_COLORS)],
             "opacity": 1.0,
         }
         user = {}
@@ -146,6 +146,7 @@ class TimelineView(QWidget):
         self._time_gate_ranges: list[tuple[float, float]] = []
         self._suppress_time_gate_signal = False
         self._peak_results: list[dict] = []
+        self._focused_peak: tuple[int, int] | None = None
         self._show_baseline_overlay = False
         self._show_boundaries_overlay = False
         self._baseline_curves: dict[int, pg.PlotDataItem] = {}
@@ -212,7 +213,10 @@ class TimelineView(QWidget):
 
     def set_channel_display(self, channel_display: dict[int, dict]):
         """Set per-channel display config (visible/order/color/opacity)."""
-        self._channel_display = _normalize_channel_display(channel_display, 3)
+        self._channel_display = {
+            int(ch_idx): dict(config or {})
+            for ch_idx, config in channel_display.items()
+        }
 
     def _update_axis_mode(self):
         """Update axis transform and unit label."""
@@ -253,6 +257,7 @@ class TimelineView(QWidget):
         self._threshold_lines = {}
         self._peak_scatters = {}
         self._peak_results = []
+        self._focused_peak = None
         self._baseline_curves = {}
         self._boundary_scatters = {}
         self._time_gate_regions = []
@@ -457,6 +462,48 @@ class TimelineView(QWidget):
 
         self._sync_overlay_items()
         self._update_visible_peak_markers()
+
+    def focus_peak(self, channel_index: int, peak_position: int):
+        """Center the timeline on a peak selected from the linked peak table."""
+        if channel_index < 0 or channel_index >= len(self._peak_results):
+            return
+        peak_idx = np.asarray(
+            self._peak_results[channel_index].get("peak_idx", []), dtype=np.int64
+        )
+        if peak_position < 0 or peak_position >= peak_idx.size:
+            return
+        sample_index = int(peak_idx[peak_position])
+        self._focused_peak = (int(channel_index), int(peak_position))
+        self._crosshair_v.setPos(float(sample_index))
+        self._crosshair_v.show()
+
+        start_idx = np.asarray(
+            self._peak_results[channel_index].get("start_idx", []), dtype=np.int64
+        )
+        end_idx = np.asarray(
+            self._peak_results[channel_index].get("end_idx", []), dtype=np.int64
+        )
+        if (
+            start_idx.size == peak_idx.size
+            and end_idx.size == peak_idx.size
+            and end_idx[peak_position] >= start_idx[peak_position]
+        ):
+            width = max(1, int(end_idx[peak_position] - start_idx[peak_position]))
+            half_span = max(32, width * 5)
+        else:
+            half_span = 100
+        max_sample = max(1, self._n_samples - 1)
+        half_span = min(half_span, max(32, max_sample // 10))
+        x_min = max(0, sample_index - half_span)
+        x_max = min(max_sample, sample_index + half_span)
+        if x_max <= x_min:
+            x_min, x_max = max(0, sample_index - 1), min(max_sample, sample_index + 1)
+        self.plot_widget.setXRange(float(x_min), float(x_max), padding=0.0)
+
+    def clear_peak_focus(self):
+        """Clear the linked peak marker from the timeline."""
+        self._focused_peak = None
+        self._crosshair_v.hide()
 
     def set_show_baseline_overlay(self, show: bool):
         """Enable/disable optional baseline overlay rendering."""

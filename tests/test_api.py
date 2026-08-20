@@ -145,6 +145,34 @@ class TestAPI:
         assert masks[0][1]  # 0.3 is within gates
         assert not masks[0][2]  # 0.6 is outside amp_max
 
+    def test_apply_gates_secondary_defaults_are_safe(self):
+        """Secondary gating works when optional area bounds are omitted."""
+        peak_results = [
+            {
+                "height_V": np.array([0.2], dtype=np.float32),
+                "width_ms": np.array([1.0], dtype=np.float32),
+                "area_Vms": np.array([0.5], dtype=np.float32),
+            }
+        ]
+
+        masks = apply_gates(peak_results, secondary_enabled=True)
+
+        assert np.array_equal(masks[0], np.array([True]))
+
+    def test_export_results_rejects_mask_length_mismatch(self):
+        """Export must not silently mark missing mask entries as selected."""
+        peak_results = [
+            {
+                "peak_idx": np.array([100, 200], dtype=np.int32),
+                "height_V": np.array([0.2, 0.3], dtype=np.float32),
+                "width_ms": np.array([1.0, 2.0], dtype=np.float32),
+                "area_Vms": np.array([0.5, 1.0], dtype=np.float32),
+            }
+        ]
+
+        with pytest.raises(ValueError, match="mask length"):
+            export_results(peak_results, masks=[np.array([True])])
+
     def test_export_results_csv(self, tmp_path):
         """Test exporting results via API."""
         peak_results = [
@@ -233,6 +261,7 @@ class TestAPI:
             masks=masks,
             fs=10_000_000,
             detector_preset="conservative",
+            detector_config={"rel_height": 0.65},
             processing_version="2.0.0",
         )
 
@@ -242,6 +271,7 @@ class TestAPI:
         assert "left_base_index" in df.columns
         assert "right_base_index" in df.columns
         assert df.iloc[0]["detector_preset"] == "conservative"
+        assert df.iloc[0]["detector_config"] == '{"rel_height":0.65}'
         assert df.iloc[0]["processing_version"] == "2.0.0"
         assert bool(df.iloc[0]["selected"]) is True
         assert int(df.iloc[0]["left_base_index"]) == 80

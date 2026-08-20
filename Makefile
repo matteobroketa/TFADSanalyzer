@@ -17,7 +17,7 @@ else
     VENV_ACTIVATE := $(VENV)/bin/activate
 endif
 
-.PHONY: help venv install test lint format clean build dist release validate-example build-exe
+.PHONY: help venv install install-dev test test-fast lint format format-check clean build dist release validate-example build-exe app
 
 help: ## Show this help message
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-15s\033[0m %s\n", $$1, $$2}'
@@ -74,7 +74,7 @@ release: ## Tag and push a new release (usage: make release VERSION=1.0.1)
 	git add tfads/_version.py
 	git commit -m "chore: bump version to $(VERSION)"
 	git tag -a "v$(VERSION)" -m "Release v$(VERSION)"
-	git push origin main --tags
+	git push origin HEAD --tags
 	@echo "Release v$(VERSION) tagged. Pushed to origin."
 	@echo "CI will build and publish to PyPI automatically."
 

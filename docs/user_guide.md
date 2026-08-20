@@ -29,14 +29,16 @@ python -m tfads.app
 - Click `File > Open` or use `Ctrl+Shift+O`
 - Select a CSV/TSV, Excel, FCS, binary (.bin/.dat), HDF5 (.h5/.hdf5), or TDMS (.tdms) file
 - The data will appear in the Timeline View
+- The Overview tab reports sample shape, duration, finite-value coverage, and warnings for constant or non-finite channels.
 
 ### 2. Setting Detection Controls
 
 - In the Controls Panel, adjust:
   - **Threshold Up (V)**: Prominence proxy used by the v2 detector
   - **Threshold Low (V)**: Legacy compatibility field (ignored in v2; deprecated)
-  - **Auto From Primary PMT**: Sets thresholds from channel statistics
-  - **Min Spacing (ms)**: Minimum distance between peaks
+- **Auto From Primary PMT**: Sets thresholds from channel statistics
+- **Min Spacing (ms)**: Minimum distance between peaks
+- **Detector Configuration**: Select Sensitive, Balanced, or Conservative and set width relative height.
 - Or drag the orange threshold lines directly on the Timeline
 
 ### 2b. Timeline Y Axis
@@ -64,6 +66,8 @@ python -m tfads.app
 - Click `Run Analysis` or press `Ctrl+R`
 - Detected peaks will be marked on the Timeline
 - Scatter plots will update with peak data
+- Progress is reported per channel; use **Cancel Analysis** to stop safely between channels.
+- If the app closes unexpectedly, use `File > Restore Last Autosave` to recover the last settings and source path.
 
 ### 4. Gating Peaks
 
@@ -74,12 +78,19 @@ python -m tfads.app
 - Add inclusive timeline windows using **Add Time Gate**
 - Drag time-gate handles directly on the timeline to refine windows
 
+### 4b. Inspecting individual peaks
+
+- Open the **Peak Table** tab to sort and review all detected peaks and their metrics.
+- Selecting a row centers the timeline on that peak, shows a crosshair, and highlights the matching scatter point.
+
 ### 5. Exporting Results
 
 - **Peaks to CSV**: `File > Export Peaks (CSV)` or `Ctrl+E`
 - **Peaks to Excel**: `File > Export Peaks (Excel)` or `Ctrl+Shift+E`
 - **Figures to PNG**: `File > Export Figures`
 - **Session**: `File > Save Session` / `Load Session`
+
+Session saves are written atomically; replacing an existing session retains a `.bak` copy.
 
 Peak exports now use a stable v2 schema with reproducibility metadata:
 - Core metrics: `height_V`, `width_ms`, `area_Vms`, `prominence_V`
