@@ -8,9 +8,12 @@ round-tripping through a text export.
 
 from __future__ import annotations
 
+import os
 from datetime import datetime
 from pathlib import Path
+from stat import S_IMODE
 from typing import Sequence
+from uuid import uuid4
 
 import numpy as np
 
@@ -139,10 +142,28 @@ def write_fcs(
 
     header = _fcs_header(_TEXT_START, text_end, data_start, data_end)
     event_data = np.ascontiguousarray(values.T, dtype="<f4")
-    with output_file.open("wb") as handle:
-        handle.write(header)
-        handle.write(text_segment)
-        handle.write(event_data.tobytes(order="C"))
+    previous_mode = None
+    if os.name == "posix":
+        try:
+            previous_mode = S_IMODE(output_file.stat().st_mode)
+        except FileNotFoundError:
+            pass
+    temporary_file = output_file.with_name(f".{output_file.name}.{uuid4().hex}.tmp")
+    created = False
+    try:
+        # Exclusive creation avoids clobbering a collision and respects umask.
+        # Publish only a complete file, preserving any previous destination.
+        with temporary_file.open("xb") as handle:
+            created = True
+            handle.write(header)
+            handle.write(text_segment)
+            handle.write(event_data.tobytes(order="C"))
+        if previous_mode is not None:
+            temporary_file.chmod(previous_mode)
+        temporary_file.replace(output_file)
+    finally:
+        if created:
+            temporary_file.unlink(missing_ok=True)
     return output_file
 
 

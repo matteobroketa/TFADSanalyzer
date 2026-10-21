@@ -8,6 +8,7 @@ Handles:
 
 from __future__ import annotations
 
+import csv
 import re
 from pathlib import Path
 from typing import Optional
@@ -49,21 +50,14 @@ def load_csv(filepath: Path) -> tuple[np.ndarray, Optional[float]]:
                 df = pd.read_excel(filepath, engine="openpyxl")
             except Exception:
                 # Some LabVIEW ".xls" exports are tab/comma text files.
-                first_line = filepath.open(
-                    "r", encoding="utf-8", errors="replace"
-                ).readline()
-                sep = "\t" if "\t" in first_line else ","
-                df = pd.read_csv(filepath, sep=sep)
+                df = _read_delimited(filepath)
                 fs = _extract_fs_from_header(df.columns)
             else:
                 fs = None
         else:
             fs = None
     else:
-        # CSV / TSV – detect separator
-        first_line = filepath.open("r", encoding="utf-8", errors="replace").readline()
-        sep = "\t" if "\t" in first_line else ","
-        df = pd.read_csv(filepath, sep=sep)
+        df = _read_delimited(filepath)
         fs = _extract_fs_from_header(df.columns)
 
     # Try to derive fs from time column
@@ -90,15 +84,9 @@ def load_csv_header(filepath: Path) -> dict:
             try:
                 df = pd.read_excel(filepath, nrows=0, engine="openpyxl")
             except Exception:
-                first_line = filepath.open(
-                    "r", encoding="utf-8", errors="replace"
-                ).readline()
-                sep = "\t" if "\t" in first_line else ","
-                df = pd.read_csv(filepath, sep=sep, nrows=0)
+                df = _read_delimited(filepath, nrows=0)
     else:
-        first_line = filepath.open("r", encoding="utf-8", errors="replace").readline()
-        sep = "\t" if "\t" in first_line else ","
-        df = pd.read_csv(filepath, sep=sep, nrows=0)
+        df = _read_delimited(filepath, nrows=0)
 
     header = {}
     fs = _extract_fs_from_header(df.columns)
@@ -107,6 +95,28 @@ def load_csv_header(filepath: Path) -> dict:
 
     header["n_columns"] = len(df.columns)
     return header
+
+
+def _read_delimited(filepath: Path, *, nrows: int | None = None) -> pd.DataFrame:
+    """Keep numeric first rows as samples in headerless text exports."""
+    with filepath.open("r", encoding="utf-8-sig", errors="replace") as handle:
+        first_line = next((line for line in handle if line.strip()), "")
+    separator = "\t" if "\t" in first_line else ","
+    fields = next(csv.reader([first_line], delimiter=separator), [])
+    nonempty_fields = [field.strip() for field in fields if field.strip()]
+    numeric_first_row = bool(nonempty_fields)
+    try:
+        for field in nonempty_fields:
+            float(field)
+    except ValueError:
+        numeric_first_row = False
+    return pd.read_csv(
+        filepath,
+        sep=separator,
+        header=None if numeric_first_row else 0,
+        nrows=nrows,
+        encoding="utf-8-sig",
+    )
 
 
 def _derive_fs_from_time(df: pd.DataFrame) -> Optional[float]:

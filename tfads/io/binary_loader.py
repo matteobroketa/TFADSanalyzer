@@ -41,10 +41,11 @@ def load_binary(
     """
     raw_bytes = filepath.read_bytes()
     offset = 0
+    n_channels = N_CHANNELS
 
     detected_fs = None
 
-    if has_header and len(raw_bytes) > 64:
+    if has_header and len(raw_bytes) >= 64:
         # Parse header (simple format: 8 bytes fs as float64, 4 bytes n_channels as int32, rest reserved)
         header = raw_bytes[:64]
         try:
@@ -53,6 +54,7 @@ def load_binary(
             # Validate: fs should be in a reasonable range (100 kHz to 100 MHz)
             if 1e5 <= candidate_fs <= 1e8 and 0 < n_ch_header <= 16:
                 detected_fs = candidate_fs
+                n_channels = n_ch_header
                 offset = 64
             else:
                 # Not a valid header – treat entire file as data
@@ -64,16 +66,19 @@ def load_binary(
             detected_fs = None
 
     data_bytes = raw_bytes[offset:]
-    raw_data = np.frombuffer(data_bytes, dtype=np.dtype(BINARY_DTYPE))
-
-    n_samples_total = len(raw_data)
-    n_samples_per_ch = n_samples_total // N_CHANNELS
-
-    if n_samples_per_ch == 0:
+    dtype = np.dtype(BINARY_DTYPE)
+    frame_size = dtype.itemsize * n_channels
+    if len(data_bytes) < frame_size:
         raise ValueError("Binary file is too small to contain valid channel data")
+    if len(data_bytes) % frame_size:
+        raise ValueError(
+            f"Binary data must contain complete {n_channels}-channel sample frames "
+            f"({frame_size} bytes each); found {len(data_bytes)} data bytes"
+        )
+    raw_data = np.frombuffer(data_bytes, dtype=dtype)
 
-    # De-interleave: data is stored as [ch0_s0, ch1_s0, ch2_s0, ch0_s1, ch1_s1, ch2_s1, ...]
-    reshaped = raw_data[: n_samples_per_ch * N_CHANNELS].reshape(-1, N_CHANNELS)
+    # Each frame contains one sample from every channel in header order.
+    reshaped = raw_data.reshape(-1, n_channels)
     data = reshaped.T.astype(np.float32)
 
     return data, detected_fs if detected_fs else None

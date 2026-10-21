@@ -90,6 +90,12 @@ python -m tfads.app
 7. Add timeline time gates if needed; use Cancel Analysis if a long run needs to stop.
 8. Export selected peaks or the raw trace as FCS later from the File menu; exports include detector configuration metadata.
 
+### Input and export integrity
+
+- CSV, TSV, and LabVIEW text exports may include a header or begin with a numeric data row. Numeric first rows are retained as samples.
+- Binary files use the channel count in a recognized 64-byte header (1–16 channels); headerless files use three interleaved channels. Incomplete sample frames are rejected instead of silently dropping values.
+- FCS export replaces the destination only after the entire file has been written. If writing fails, an existing export is preserved.
+
 ## Programmatic API
 
 ```python
