@@ -2,9 +2,13 @@ name: CI
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main, dev, public-main]
   pull_request:
-    branches: [main]
+    branches: [main, public-main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test:
