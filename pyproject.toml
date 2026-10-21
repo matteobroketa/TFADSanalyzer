@@ -65,7 +65,7 @@ tfads = "tfads.app:main"
 packages = ["tfads", "tfads.analysis", "tfads.io", "tfads.peaks", "tfads.gating", "tfads.ui", "tfads.viz", "tfads.settings"]
 
 [tool.setuptools.dynamic]
-version = {attr = "tfads.__version__"}
+version = {attr = "tfads._version.__version__"}
 
 [tool.black]
 line-length = 88
