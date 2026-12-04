@@ -35,6 +35,7 @@ dependencies = [
     "nptdms>=1.9",
     "openpyxl>=3.1",
     "fcsparser>=0.2.8",
+    "six>=1.16",  # imported by fcsparser but not declared by it
     "PySide6>=6.6",
     "pyqtgraph>=0.13",
     "matplotlib>=3.8",
@@ -74,6 +75,11 @@ target-version = ["py311"]
 [tool.ruff]
 line-length = 88
 target-version = "py311"
+
+[tool.ruff.lint]
+# Pin the rule set explicitly so new ruff releases that widen the
+# default selection don't break CI.
+select = ["E4", "E7", "E9", "F"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
